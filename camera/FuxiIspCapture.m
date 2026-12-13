@@ -132,7 +132,7 @@ static NSMutableSet<NSString *> *gLoggedUnknownKeys;
 
 static void fuxi_cam_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 static void fuxi_cam_log(const char *fmt, ...) {
-    char buf[384];
+    char buf[1024];
     va_list ap;
     va_start(ap, fmt);
     vsnprintf(buf, sizeof(buf), fmt, ap);
@@ -1927,9 +1927,109 @@ static unsigned fuxi_hook_xpc_init_sanitize(Class cls) {
     return 1;
 }
 
+typedef struct {
+    double width;
+    double height;
+} FuxiM2MSize;
+
+static FuxiM2MSize fuxi_m2m_max_upscale(id self, SEL _cmd) {
+    (void)self; (void)_cmd;
+    FuxiM2MSize sz = { 16.0, 16.0 };
+    return sz;
+}
+
+static FuxiM2MSize fuxi_m2m_max_downscale(id self, SEL _cmd) {
+    (void)self; (void)_cmd;
+    FuxiM2MSize sz = { 0.0625, 0.0625 };
+    return sz;
+}
+
+static uint32_t fuxi_m2m_min_dim(id self, SEL _cmd) {
+    (void)self; (void)_cmd;
+    return 16u;
+}
+
+static void fuxi_noop_void(id self, SEL _cmd) {
+    (void)self; (void)_cmd;
+}
+
+static void fuxi_uncaught_exception_handler(NSException *ex) {
+    NSArray<NSString *> *syms = ex.callStackSymbols;
+    NSString *top = (syms.count > 0)
+        ? [[syms subarrayWithRange:NSMakeRange(0, syms.count < 6 ? syms.count : 6)] componentsJoinedByString:@" | "]
+        : @"-";
+    fuxi_cam_log("UNCAUGHT NSException name=%s reason=%s stack=%s",
+                 ex.name.UTF8String ?: "?",
+                 ex.reason.UTF8String ?: "?",
+                 top.UTF8String ?: "?");
+}
+
+static void fuxi_hook_m2m_and_graph_diag(void) {
+    NSSetUncaughtExceptionHandler(&fuxi_uncaught_exception_handler);
+
+    /* Without Apple's hardware AppleM2ScalerCSCDriver, +[FigM2MController queryCapabilities]
+     * leaves maxUpscale/maxDownscale as {0, 0}, causing BWPixelTransferNode.m:1788
+     * ("supportedScalingConfiguration") to drop EVERY single preview frame before
+     * VTPixelTransferSessionTransferImage ever runs. Supply standard [1/16, 16] bounds so
+     * BWPixelTransferNode proceeds to VideoToolbox software/Metal transfer. */
+    Class m2m = objc_getClass("FigM2MController");
+    if (m2m) {
+        unsigned hooked = 0;
+        Method mUp = class_getClassMethod(m2m, sel_registerName("maxUpscale"));
+        if (mUp) { method_setImplementation(mUp, (IMP)fuxi_m2m_max_upscale); hooked++; }
+        Method mDn = class_getClassMethod(m2m, sel_registerName("maxDownscale"));
+        if (mDn) { method_setImplementation(mDn, (IMP)fuxi_m2m_max_downscale); hooked++; }
+        const char *dimSels[] = { "minSourceWidth", "minSourceHeight", "minDestinationWidth", "minDestinationHeight" };
+        for (size_t i = 0; i < sizeof(dimSels) / sizeof(dimSels[0]); ++i) {
+            Method md = class_getClassMethod(m2m, sel_registerName(dimSels[i]));
+            if (md) { method_setImplementation(md, (IMP)fuxi_m2m_min_dim); hooked++; }
+        }
+        fuxi_cam_log("FigM2MController scaling bounds hooked (%u methods: upscale=16 downscale=0.0625 minDim=16)", hooked);
+    } else {
+        fuxi_cam_log("FigM2MController class not loaded yet");
+    }
+
+    Class fmtCls = objc_getClass("FigCaptureSourceVideoFormat");
+    if (fmtCls) {
+        Method mSoft = class_getInstanceMethod(fmtCls, sel_registerName("configureForSoftISPSupport"));
+        if (mSoft) {
+            method_setImplementation(mSoft, (IMP)fuxi_noop_void);
+            fuxi_cam_log("disabled -[FigCaptureSourceVideoFormat configureForSoftISPSupport]");
+        }
+    }
+
+    Class bwGraph = objc_getClass("BWGraph");
+    if (bwGraph) {
+        SEL commitSel = sel_registerName("commitConfigurationWithID:error:");
+        Method mc = class_getInstanceMethod(bwGraph, commitSel);
+        if (mc) {
+            typedef BOOL (*FuxiCommitFn)(id, SEL, int64_t, NSError * __autoreleasing *);
+            FuxiCommitFn origCommit = (FuxiCommitFn)method_getImplementation(mc);
+            IMP wrapped = imp_implementationWithBlock(^BOOL(id graphObj, int64_t cfgID, NSError * __autoreleasing *errOut) {
+                @try {
+                    return origCommit(graphObj, commitSel, cfgID, errOut);
+                } @catch (NSException *ex) {
+                    NSArray<NSString *> *syms = ex.callStackSymbols;
+                    NSString *top = (syms.count > 0)
+                        ? [[syms subarrayWithRange:NSMakeRange(0, syms.count < 8 ? syms.count : 8)] componentsJoinedByString:@" | "]
+                        : @"-";
+                    fuxi_cam_log("BWGraph commitConfigurationWithID:%lld EXC name=%s reason=%s",
+                                 (long long)cfgID,
+                                 ex.name.UTF8String ?: "?",
+                                 ex.reason.UTF8String ?: "?");
+                    fuxi_cam_log("BWGraph EXC stack=%s", top.UTF8String ?: "?");
+                    @throw;
+                }
+            });
+            method_setImplementation(mc, wrapped);
+        }
+    }
+}
+
 static void fuxi_disable_smart_style_rendering(void) {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
+        fuxi_hook_m2m_and_graph_diag();
         unsigned classCount = 0, hooked = 0, touched = 0;
         Class __unsafe_unretained *classes = objc_copyClassList(&classCount);
         for (unsigned i = 0; classes && i < classCount; i++) {
@@ -1960,6 +2060,12 @@ static void fuxi_disable_smart_style_rendering(void) {
              * leaving shutter button disabled (CaptureUnavailable) while burning ~150 MB RAM. */
             n += fuxi_hook_bool_property(classes[i], "irisMovieCaptureEnabled",
                                          "setIrisMovieCaptureEnabled:");
+            /* Disable SoftISP (BWSoftISPProcessorController / H13FastPostDemosaicProcShaders):
+             * SoftISP compiles Apple-GPU-only Metal shaders that fail (-73628) on Adreno Turnip,
+             * causing BWPhotonicEngineNodeResourceCoordinator.m:503 to fail setup and abort all
+             * still photo captures. Disabling softISPSupported routes stills via firmware YUV. */
+            n += fuxi_hook_bool_property(classes[i], "softISPSupported",
+                                         "setSoftISPSupported:");
             if (strcmp(name, "FigCaptureSourceConfiguration") == 0 ||
                 strcmp(name, "FigCaptureVideoPreviewSinkConfiguration") == 0 ||
                 strcmp(name, "FigCaptureIrisSinkConfiguration") == 0) {
