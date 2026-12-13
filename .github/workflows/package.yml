@@ -29,10 +29,6 @@ on:
         description: "Optional Mac LAN Absinthe relay host[:port] for Apple ID / iCloud login (e.g. 192.168.1.25:16969)"
         type: string
         default: ""
-      fp_engines_url:
-        description: "Optional URL to Apple Music arm64-v8a .zip/.apk/.apks/.tar.gz containing libCoreADI.so & libstoreapi.so (overrides FUXI_FP_ENGINES_URL secret)"
-        type: string
-        default: ""
 
 permissions:
   contents: read
@@ -135,7 +131,7 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: UniXNU/build/adreno-metal-bridge/ios27
-          key: m2v-bridge-ios27-${{ hashFiles('UniXNU/scripts/data/gpu-metal-vulkan-inputs.json', 'UniXNU/drivers/AdrenoMetal/bridge/*.rs', 'UniXNU/drivers/AdrenoMetal/bridge/patches/*.patch', 'UniXNU/drivers/AdrenoMetal/shaders/*.ll', 'UniXNU/scripts/build-adreno-metal-bridge.py', 'UniXNU-fuxi/patches/*.patch') }}
+          key: m2v-bridge-ios27-${{ hashFiles('UniXNU/scripts/data/gpu-metal-vulkan-inputs.json', 'UniXNU/drivers/AdrenoMetal/bridge/*.rs', 'UniXNU/drivers/AdrenoMetal/bridge/patches/*.patch', 'UniXNU/drivers/AdrenoMetal/shaders/*.ll', 'UniXNU/scripts/build-adreno-metal-bridge.py', 'UniXNU-fuxi/patches/metal2vulkan-*.patch') }}
       - name: pin ath12k freebsd sources
         # Ath12kWifi tools/fetch-sources.py clones the branch named by source-lock.json "ref" and
         # then requires its head to equal the locked commit. releng/15.1 moves, so the check fails
@@ -182,43 +178,19 @@ jobs:
         with:
           path: UniXNU/out/fuxi/${{ inputs.os }}/fuxi/os-assets
           key: fuxi-os-assets-${{ inputs.os }}-v2
-      - name: check CoreADI fp-engines config
-        id: fp-engines-check
+      - name: restore redwood anisette arm64e cache
         if: ${{ !inputs.root_image_only }}
-        env:
-          FP_ENGINES_URL: ${{ inputs.fp_engines_url || secrets.FUXI_FP_ENGINES_URL }}
-        run: |
-          if [ -n "$FP_ENGINES_URL" ]; then
-            echo "enabled=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "enabled=false" >> "$GITHUB_OUTPUT"
-          fi
-      - name: restore unicorn ios arm64 cache
-        if: ${{ !inputs.root_image_only && steps.fp-engines-check.outputs.enabled == 'true' }}
         uses: actions/cache@v4
         with:
-          path: UniXNU-fuxi/.cache/unicorn-ios
-          key: fuxi-unicorn-ios-arm64-v1-${{ hashFiles('UniXNU-fuxi/scripts/build-fuxi-fpengine.py') }}
-      - name: build fuxi-fpengine and stage CoreADI libraries
-        if: ${{ !inputs.root_image_only && steps.fp-engines-check.outputs.enabled == 'true' }}
+          path: UniXNU-fuxi/.cache/redwood-anisette
+          key: fuxi-redwood-anisette-arm64e-v1-${{ hashFiles('UniXNU-fuxi/scripts/build-fuxi-redwood-anisetted.py', 'UniXNU-fuxi/patches/apple-auth-store-v1-md.patch') }}
+      - name: build fuxi-anisetted (Redwood pure C++20 apple-auth + MbedTLS)
+        if: ${{ !inputs.root_image_only }}
         working-directory: UniXNU-fuxi
-        env:
-          FP_ENGINES_URL: ${{ inputs.fp_engines_url || secrets.FUXI_FP_ENGINES_URL }}
-          GH_TOKEN: ${{ github.token }}
         run: |
-          archive="$RUNNER_TEMP/fp-engines-archive"
-          if [[ "$FP_ENGINES_URL" == https://api.github.com/* ]]; then
-            curl -fsSL -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/octet-stream" "$FP_ENGINES_URL" -o "$archive"
-          elif [[ "$FP_ENGINES_URL" == https://github.com/* ]]; then
-            curl -fsSL -H "Authorization: Bearer $GH_TOKEN" "$FP_ENGINES_URL" -o "$archive"
-          else
-            curl -fsSL "$FP_ENGINES_URL" -o "$archive"
-          fi
-          python3 scripts/extract-fp-engines.py "$archive" "$RUNNER_TEMP/fp-engines"
-          rm -f "$archive"
-          python3 scripts/build-fuxi-fpengine.py \
-            --cache-dir .cache/unicorn-ios \
-            --output "$RUNNER_TEMP/fuxi-fpengine"
+          python3 scripts/build-fuxi-redwood-anisetted.py \
+            --cache-dir .cache/redwood-anisette \
+            --output "$RUNNER_TEMP/fuxi-anisetted"
       - name: gpu addon and owner trust
         if: ${{ !inputs.root_image_only }}
         working-directory: UniXNU-fuxi
@@ -230,8 +202,8 @@ jobs:
           if [ -n "${{ inputs.absinthe_relay }}" ]; then
             extra+=(--absinthe-relay "${{ inputs.absinthe_relay }}")
           fi
-          if [ -f "$RUNNER_TEMP/fuxi-fpengine" ] && [ -d "$RUNNER_TEMP/fp-engines" ]; then
-            extra+=(--fpengine-bin "$RUNNER_TEMP/fuxi-fpengine" --fp-engines-dir "$RUNNER_TEMP/fp-engines")
+          if [ -f "$RUNNER_TEMP/fuxi-anisetted" ]; then
+            extra+=(--anisetted-bin "$RUNNER_TEMP/fuxi-anisetted")
           fi
           assets="../UniXNU/out/fuxi/${{ inputs.os }}/fuxi/os-assets"
           python3 scripts/build-fuxi-gpu-addon.py \

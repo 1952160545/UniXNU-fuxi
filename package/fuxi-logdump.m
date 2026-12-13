@@ -40,7 +40,7 @@ static const char *const kDefaultProcesses[] = {
     "cameracaptured", "Camera", "Files", "Weather", "backboardd",
     "Setup", "budd", "mobileactivationd", "purplebuddy",
     "akd", "Preferences", "accountsd", "appleaccountd",
-    "amsaccountsd", "adid", "absd", "fuxi-fpengine", "fairplayd.H2",
+    "amsaccountsd", "adid", "absd", "fuxi-anisetted", "fairplayd.H2",
 };
 static char gProcesses[64][48];
 static unsigned gProcessCount;
@@ -138,7 +138,7 @@ static bool urgent(const char *text)
         "[fuxi-metal-refuse]", "native-metal:", "protection",
         "Activation", "activation", "Buddy", "buddy", "Setup", "Passcode", "passcode", "Biometric", "Pearl", "Keybag",
         "FuxiAppleID", "AARequest", "AAResponse", "AAAbsintheSigner", "AKURLSessHdrs", "AKSessionHeaders",
-        "AKAnisette", "WireReq", "fpengine", "anisette", "AuthKit", "AppleAccount", "GrandSlam",
+        "AKAnisette", "AIASSession", "WireReq", "fuxi-anisetted", "anisette", "AuthKit", "AppleAccount", "GrandSlam",
         "AKAuthentication", "authkit", "fairplay",
     };
     for (unsigned i = 0; i < sizeof words / sizeof words[0]; ++i) if (strstr(text, words[i])) return true;

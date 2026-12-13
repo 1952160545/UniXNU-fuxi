@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build and stage libFuxiAppleID.dylib (and optional Absinthe relay config / fuxi-fpengine) for fuxi iOS 27."""
+"""Build and stage libFuxiAppleID.dylib (+ Redwood fuxi-anisetted / optional Absinthe relay) for fuxi iOS 27."""
 import argparse
 import hashlib
 import json
@@ -37,9 +37,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('output', type=Path)
     parser.add_argument('target', choices=('ios27', 'ios', 'macos27'))
-    parser.add_argument('--absinthe-relay', default='', help='Optional Mac Absinthe relay host[:port] written to etc/absinthe-relay.txt')
-    parser.add_argument('--fpengine-bin', type=Path, default=None, help='Optional prebuilt arm64 fuxi-fpengine executable')
-    parser.add_argument('--fp-engines-dir', type=Path, default=None, help='Optional directory containing libCoreADI.so / libstoreapi.so')
+    parser.add_argument('--absinthe-relay', default='', help='Optional Mac/PC Absinthe relay host[:port] written to etc/absinthe-relay.txt')
+    parser.add_argument('--anisetted-bin', type=Path, default=None, help='Prebuilt arm64e fuxi-anisetted executable (Redwood pure C++20 apple-auth)')
     args = parser.parse_args()
 
     out = args.output.resolve()
@@ -100,61 +99,55 @@ def main():
         directories['etc'] = 'etc'
         files['etc/absinthe-relay.txt'] = hashlib.sha256(relay_file.read_bytes()).hexdigest()
 
-    if args.fpengine_bin is not None:
-        fp_src = args.fpengine_bin.expanduser().resolve()
-        if not fp_src.is_file():
-            raise SystemExit(f'Missing fuxi-fpengine binary: {fp_src}')
+    if args.anisetted_bin is not None:
+        ani_src = args.anisetted_bin.expanduser().resolve()
+        if not ani_src.is_file():
+            raise SystemExit(f'Missing fuxi-anisetted binary: {ani_src}')
         bin_dir = out / 'bin'
         bin_dir.mkdir(parents=True, exist_ok=True)
-        fp_dst = bin_dir / 'fuxi-fpengine'
-        shutil.copy2(fp_src, fp_dst)
-        fp_dst.chmod(0o755)
-        fp_ent = out / 'fpengine-entitlements.plist'
-        fp_ent.write_bytes(plistlib.dumps({
+        ani_dst = bin_dir / 'fuxi-anisetted'
+        shutil.copy2(ani_src, ani_dst)
+        ani_dst.chmod(0o755)
+        ani_ent = out / 'anisetted-entitlements.plist'
+        ani_ent.write_bytes(plistlib.dumps({
             'com.apple.private.security.no-container': True,
-            'dynamic-codesigning': True,
-            'com.apple.security.cs.allow-jit': True,
-            'com.apple.security.cs.allow-unsigned-executable-memory': True,
         }))
         subprocess.run([
             'codesign', '--force', '--sign', '-', '--pagesize', '4096',
-            '--identifier', 'org.unixnu.fuxi.fpengine',
-            '--entitlements', str(fp_ent),
-            str(fp_dst),
+            '--identifier', 'org.unixnu.fuxi.anisetted',
+            '--entitlements', str(ani_ent),
+            str(ani_dst),
         ], check=True)
-        subprocess.run(['codesign', '--verify', '--strict', str(fp_dst)], check=True)
-        cdhashes['fuxi-fpengine'] = cdhash_of(fp_dst)
+        subprocess.run(['codesign', '--verify', '--strict', str(ani_dst)], check=True)
+        cdhashes['fuxi-anisetted'] = cdhash_of(ani_dst)
         directories['wifi-bin'] = 'bin'
-        files['bin/fuxi-fpengine'] = hashlib.sha256(fp_dst.read_bytes()).hexdigest()
+        files['bin/fuxi-anisetted'] = hashlib.sha256(ani_dst.read_bytes()).hexdigest()
 
         daemons_dir = out / 'daemons'
         daemons_dir.mkdir(parents=True, exist_ok=True)
         job = {
-            'Label': 'org.unixnu.fuxi.fpengine',
+            'Label': 'org.unixnu.fuxi.anisetted',
             'ProgramArguments': [
-                '/usr/libexec/fuxi-fpengine',
-                '--lib-dir', '/private/var/ngpu/fp-engines',
-                '--adi-dir', '/private/var/db/fuxi-adi',
+                '/usr/libexec/fuxi-anisetted',
+                '--state-dir', '/private/var/db/fuxi-redwood-adi',
             ],
             'RunAtLoad': True,
             'KeepAlive': True,
-            'ThrottleInterval': 5,
+            'EnablePressuredExit': False,
+            'ProcessType': 'Adaptive',
+            'JetsamProperties': {
+                'ActiveSoftMemoryLimit': 48,
+                'InactiveHardMemoryLimit': 32,
+                'JetsamMemoryLimit': 48,
+                'JetsamPriority': 100,
+            },
+            'ThrottleInterval': 3,
             'UserName': 'root',
         }
-        job_path = daemons_dir / 'org.unixnu.fuxi.fpengine.plist'
+        job_path = daemons_dir / 'org.unixnu.fuxi.anisetted.plist'
         job_path.write_bytes(plistlib.dumps(job))
         directories['daemons'] = 'daemons'
-        files['daemons/org.unixnu.fuxi.fpengine.plist'] = hashlib.sha256(job_path.read_bytes()).hexdigest()
-
-    if args.fp_engines_dir is not None:
-        eng_src = args.fp_engines_dir.expanduser().resolve()
-        if not eng_src.is_dir():
-            raise SystemExit(f'Missing fp-engines directory: {eng_src}')
-        eng_dst = out / 'fp-engines'
-        shutil.copytree(eng_src, eng_dst)
-        directories['fp-engines'] = 'fp-engines'
-        for p in sorted(x for x in eng_dst.rglob('*') if x.is_file()):
-            files[f'fp-engines/{p.relative_to(eng_dst).as_posix()}'] = hashlib.sha256(p.read_bytes()).hexdigest()
+        files['daemons/org.unixnu.fuxi.anisetted.plist'] = hashlib.sha256(job_path.read_bytes()).hexdigest()
 
     report = {
         'built': True,

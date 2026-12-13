@@ -15,6 +15,7 @@
 #import <CoreMedia/CoreMedia.h>
 #import <CoreVideo/CoreVideo.h>
 #include <dlfcn.h>
+#include <objc/message.h>
 #include <objc/runtime.h>
 #include <os/lock.h>
 #include <os/log.h>
@@ -137,7 +138,7 @@ static void fuxi_cam_log(const char *fmt, ...) {
     vsnprintf(buf, sizeof(buf), fmt, ap);
     va_end(ap);
     if (gLog) {
-        os_log(gLog, "[fuxi-camera-hal] %{public}s", buf);
+        os_log_error(gLog, "[fuxi-camera-hal] %{public}s", buf);
     }
 }
 
@@ -282,20 +283,16 @@ static NSDictionary *fuxi_make_format_entry(const FuxiStreamFormatSpec *spec, bo
     OSStatus err = CMVideoFormatDescriptionCreate(kCFAllocatorDefault, FUXI_PIXFMT_420F, outW, outH, NULL, &desc);
     if (err != noErr || !desc) return nil;
 
-    NSArray<NSNumber *> *pixfmts = @[
+    NSArray<NSNumber *> *videoPixfmts = @[
         @(FUXI_PIXFMT_420F),
         @(FUXI_PIXFMT_420V),
         @(FUXI_PIXFMT_X420),
         @(FUXI_PIXFMT_XF20),
         @(FUXI_PIXFMT_X422),
-        @(FUXI_PIXFMT_L008),
-        @(FUXI_PIXFMT_L016),
-        @(FUXI_PIXFMT_JSPP),
         @(FUXI_PIXFMT_BGRA),
-        @(FUXI_PIXFMT_HDEP),
-        @(FUXI_PIXFMT_FDEP),
-        @(FUXI_PIXFMT_HDIS),
-        @(FUXI_PIXFMT_FDIS),
+    ];
+    NSArray<NSNumber *> *rawPixfmts = @[
+        @(FUXI_PIXFMT_BXC8),
         @(FUXI_PIXFMT_BGG4),
         @(FUXI_PIXFMT_RGG4),
         @(FUXI_PIXFMT_GRB4),
@@ -323,10 +320,10 @@ static NSDictionary *fuxi_make_format_entry(const FuxiStreamFormatSpec *spec, bo
         @"MinScaleFactor": @1.0,
         @"MaxScaleFactor": @16.0,
         @"MaxDownscaleFactor": @16.0,
-        @"SupportedPixelFormats": pixfmts,
+        @"SupportedPixelFormats": videoPixfmts,
         @"StabilizationSupported": @YES,
         @"GeometricDistortionCorrectionSupported": @YES,
-        @"StyleEngineSupported": @YES,
+        @"StyleEngineSupported": @NO,
         @"CompressedStillImageCaptureSupported": @YES,
         @"FaceTrackingSupported": @YES,
         @"StreamingForegroundSegmentationSupported": @YES,
@@ -334,6 +331,9 @@ static NSDictionary *fuxi_make_format_entry(const FuxiStreamFormatSpec *spec, bo
         @"BufferPoolBytesPerRowAlignmentRequirement": @64,
         @"BufferPoolPlaneAlignmentRequirement": @4096,
     };
+    NSMutableDictionary *rawCapsMut = [outCaps mutableCopy];
+    rawCapsMut[@"SupportedPixelFormats"] = rawPixfmts;
+    NSDictionary *rawCaps = [rawCapsMut copy];
     /* Metadata sub-capabilities verified from CMCapture!BWMultiStreamCameraSourceNode:
      *   - line 5313/5318/5335: SupportedOutputs[@"Metadata"][@"LightSourceMask" / @"KeypointDescriptorData" / semanticMaskType]
      *   - line 8656: SupportedOutputs[@"Metadata"][@"LTMThumbnail"][@"PostLTMThumbnailSupported" / @"MaxOutputDimensions" (lowercase width/height)] */
@@ -399,17 +399,15 @@ static NSDictionary *fuxi_make_format_entry(const FuxiStreamFormatSpec *spec, bo
             @"IntermediateTap": outCaps,
             @"StillImage": outCaps,
             @"StillImageIntermediateTap": outCaps,
-            @"StillImageRaw": outCaps,
-            @"Raw": outCaps,
-            @"ProResRaw": outCaps,
+            @"StillImageRaw": rawCaps,
+            @"Raw": rawCaps,
+            @"ProResRaw": rawCaps,
             @"HueMap": outCaps,
-            @"Depth": outCaps,
-            @"PointCloud": outCaps,
             @"SynthRefFusMap": outCaps,
-            @"SensorInterfaceRaw": outCaps,
-            @"SashimiRaw": outCaps,
-            @"SushiRaw": outCaps,
-            @"FocusPixelData": outCaps,
+            @"SensorInterfaceRaw": rawCaps,
+            @"SashimiRaw": rawCaps,
+            @"SushiRaw": rawCaps,
+            @"FocusPixelData": rawCaps,
             @"Metadata": metadataCaps,
         },
     }];
@@ -440,6 +438,7 @@ static NSDictionary *fuxi_stream_supported_properties(void) {
         @"VideoOutputHandlers": fuxi_prop_desc(@"Collection", @"ReadWrite"),
         @"BufferPoolsByOutput": fuxi_prop_desc(@"Collection", @"ReadWrite"),
         @"StillImageCaptureNow": fuxi_prop_desc(@"Collection", @"WriteOnly"),
+        @"StillImageCaptureNowAfterAutofocusTimeout": fuxi_prop_desc(@"Collection", @"WriteOnly"),
         @"StillImageBufferQueue": fuxi_prop_desc(@"BufferQueue", @"ReadWrite"),
         @"MultipleOutputSupportEnabled": fuxi_prop_desc(@"Boolean", @"ReadWrite"),
         @"FocalLength": fuxi_prop_desc(@"Number", @"ReadOnly"),
@@ -739,7 +738,7 @@ static CVPixelBufferRef fuxi_create_filled_pixel_buffer(FuxiStreamStorage *st,
     return pb;
 }
 
-static void fuxi_deliver_frame(FuxiStreamStorage *st, bool stillOnly) {
+static void fuxi_deliver_frame(FuxiStreamStorage *st, bool stillOnly, NSDictionary *stillOpts) {
     @autoreleasepool {
     NSDictionary *enabled = nil;
     NSDictionary *configs = nil;
@@ -808,6 +807,11 @@ static void fuxi_deliver_frame(FuxiStreamStorage *st, bool stillOnly) {
 
             uint64_t seq = __atomic_load_n(&st->framesSent, __ATOMIC_RELAXED) + 1ULL;
             NSMutableDictionary *meta = fuxi_make_frame_metadata(st->isFront, fmtIdx, maxFps, pts, seq);
+            if (stillOnly && [stillOpts isKindOfClass:NSDictionary.class]) {
+                for (NSString *sk in @[ @"SettingsID", @"CaptureSettingsID", @"StillImageCaptureType", @"CaptureType" ]) {
+                    if (stillOpts[sk]) meta[sk] = stillOpts[sk];
+                }
+            }
             CVBufferSetAttachment(pb, CFSTR("MetadataDictionary"), (__bridge CFDictionaryRef)meta,
                                   kCVAttachmentMode_ShouldPropagate);
 
@@ -841,7 +845,7 @@ static void fuxi_deliver_frame(FuxiStreamStorage *st, bool stillOnly) {
             if (sentThisOut) {
                 delivered = true;
                 uint64_t n = __atomic_add_fetch(&st->framesSent, 1ULL, __ATOMIC_RELAXED);
-                if (n == 1 || (n % 300ULL) == 0) {
+                if (stillOnly || n == 1 || (n % 300ULL) == 0) {
                     fuxi_cam_log("stream(%s) delivered frame #%llu out=%s still=%d",
                                  st->isFront ? "Front-WHITE" : "Back-BLACK",
                                  (unsigned long long)n, outID.UTF8String ?: "?", stillOnly ? 1 : 0);
@@ -856,6 +860,11 @@ static void fuxi_deliver_frame(FuxiStreamStorage *st, bool stillOnly) {
             if (pb) {
                 uint64_t seq = __atomic_load_n(&st->framesSent, __ATOMIC_RELAXED) + 1ULL;
                 NSMutableDictionary *meta = fuxi_make_frame_metadata(st->isFront, fmtIdx, maxFps, pts, seq);
+                if ([stillOpts isKindOfClass:NSDictionary.class]) {
+                    for (NSString *sk in @[ @"SettingsID", @"CaptureSettingsID", @"StillImageCaptureType", @"CaptureType" ]) {
+                        if (stillOpts[sk]) meta[sk] = stillOpts[sk];
+                    }
+                }
                 CVBufferSetAttachment(pb, CFSTR("MetadataDictionary"), (__bridge CFDictionaryRef)meta,
                                       kCVAttachmentMode_ShouldPropagate);
                 CMVideoFormatDescriptionRef fdesc = NULL;
@@ -1309,6 +1318,7 @@ static OSStatus fuxi_stream_set_property(FuxiBaseObjectRef obj, CFStringRef key,
     if (!st) return kFuxiErrParam;
     NSString *k = (__bridge NSString *)key;
     bool triggerStill = false;
+    NSDictionary *stillOpts = nil;
 
     os_unfair_lock_lock(&st->lock);
     if (st->invalidated) {
@@ -1390,8 +1400,15 @@ static OSStatus fuxi_stream_set_property(FuxiBaseObjectRef obj, CFStringRef key,
         fuxi_cf_replace(&st->bufferPools, value);
     } else if ([k isEqualToString:@"StillImageBufferQueue"]) {
         fuxi_cf_replace(&st->stillBufferQueue, value);
-    } else if ([k isEqualToString:@"StillImageCaptureNow"]) {
+    } else if ([k isEqualToString:@"StillImageCaptureNow"] ||
+               [k isEqualToString:@"StillImageCaptureNowAfterAutofocusTimeout"]) {
         triggerStill = true;
+        if (value && [(__bridge id)value isKindOfClass:NSDictionary.class]) {
+            stillOpts = [(__bridge NSDictionary *)value copy];
+        }
+        fuxi_cam_log("stream(%s) %s opts=%s",
+                     st->isFront ? "Front-WHITE" : "Back-BLACK",
+                     k.UTF8String, stillOpts ? stillOpts.description.UTF8String : "(null)");
     } else if ([k isEqualToString:@"MultipleOutputSupportEnabled"]) {
         if (value && [(__bridge id)value respondsToSelector:@selector(boolValue)]) {
             st->multiOutputEnabled = [(__bridge id)value boolValue];
@@ -1448,7 +1465,7 @@ static OSStatus fuxi_stream_set_property(FuxiBaseObjectRef obj, CFStringRef key,
         dispatch_queue_t q = (__bridge dispatch_queue_t)st->queue;
         CFRetain(obj);
         dispatch_async(q, ^{
-            fuxi_deliver_frame(st, true);
+            fuxi_deliver_frame(st, true, stillOpts);
             dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
                 CFRelease(obj);
             });
@@ -1480,7 +1497,7 @@ static OSStatus fuxi_stream_start(FuxiBaseObjectRef obj) {
     dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, q);
     dispatch_source_set_timer(timer, DISPATCH_TIME_NOW, intervalNs, intervalNs / 10);
     dispatch_source_set_event_handler(timer, ^{
-        fuxi_deliver_frame(st, false);
+        fuxi_deliver_frame(st, false, nil);
     });
     st->timer = (void *)CFBridgingRetain(timer);
     dispatch_resume(timer);
@@ -1842,6 +1859,74 @@ static unsigned fuxi_hook_bool_property(Class cls, const char *getterName, const
     return hooked;
 }
 
+static id fuxi_nil_obj_getter(id self, SEL _cmd) {
+    (void)self; (void)_cmd;
+    return nil;
+}
+
+static unsigned fuxi_hook_nil_obj_property(Class cls, const char *getterName, const char *setterName) {
+    unsigned hooked = 0;
+    Method getter = class_getInstanceMethod(cls, sel_registerName(getterName));
+    if (getter && class_getInstanceMethod(class_getSuperclass(cls), sel_registerName(getterName)) != getter) {
+        const char *types = method_getTypeEncoding(getter);
+        if (types && types[0] == '@' && method_getNumberOfArguments(getter) == 2) {
+            method_setImplementation(getter, (IMP)fuxi_nil_obj_getter);
+            hooked++;
+        }
+    }
+    Method setter = class_getInstanceMethod(cls, sel_registerName(setterName));
+    if (setter && class_getInstanceMethod(class_getSuperclass(cls), sel_registerName(setterName)) != setter &&
+        method_getNumberOfArguments(setter) == 3) {
+        typedef void (*FuxiObjSetter)(id, SEL, id);
+        FuxiObjSetter original = (FuxiObjSetter)method_getImplementation(setter);
+        SEL setterSel = method_getName(setter);
+        IMP replacement = imp_implementationWithBlock(^(id obj, id value) {
+            (void)value;
+            original(obj, setterSel, nil);
+        });
+        method_setImplementation(setter, replacement);
+        hooked++;
+    }
+    return hooked;
+}
+
+static void fuxi_clear_bool_ivar(id obj, const char *ivarName) {
+    if (!obj || !ivarName) return;
+    Ivar iv = class_getInstanceVariable(object_getClass(obj), ivarName);
+    if (!iv) return;
+    const char *enc = ivar_getTypeEncoding(iv);
+    if (enc && (enc[0] == 'B' || enc[0] == 'c')) {
+        *((uint8_t *)((__bridge void *)obj) + ivar_getOffset(iv)) = 0;
+    }
+}
+
+static unsigned fuxi_hook_xpc_init_sanitize(Class cls) {
+    SEL sel = sel_registerName("initWithXPCEncoding:");
+    Method m = class_getInstanceMethod(cls, sel);
+    if (!m || class_getInstanceMethod(class_getSuperclass(cls), sel) == m) return 0;
+    typedef void *(*FuxiXpcInit)(void *, SEL, void *);
+    FuxiXpcInit original = (FuxiXpcInit)method_getImplementation(m);
+    IMP replacement = imp_implementationWithBlock(^void *(void *obj, void *xpc) {
+        void *res = original(obj, sel, xpc);
+        if (res) {
+            id objRes = (__bridge id)res;
+            fuxi_clear_bool_ivar(objRes, "_depthDataDeliveryEnabled");
+            fuxi_clear_bool_ivar(objRes, "_portraitAutoSuggestEnabled");
+            fuxi_clear_bool_ivar(objRes, "_irisMovieCaptureEnabled");
+            fuxi_clear_bool_ivar(objRes, "_smartStyleRenderingEnabled");
+            fuxi_clear_bool_ivar(objRes, "_smartStyleReversibilityEnabled");
+            fuxi_clear_bool_ivar(objRes, "_embedsDepthDataInImage");
+            SEL setDepthFmt = sel_registerName("setDepthDataFormat:");
+            if ([objRes respondsToSelector:setDepthFmt]) {
+                ((void (*)(id, SEL, id))objc_msgSend)(objRes, setDepthFmt, nil);
+            }
+        }
+        return res;
+    });
+    method_setImplementation(m, replacement);
+    return 1;
+}
+
 static void fuxi_disable_smart_style_rendering(void) {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
@@ -1857,24 +1942,36 @@ static void fuxi_disable_smart_style_rendering(void) {
                                                  "setSmartStyleRenderingEnabled:");
             n += fuxi_hook_bool_property(classes[i], "smartStyleReversibilityEnabled",
                                          "setSmartStyleReversibilityEnabled:");
-            /* Also disable monocular video depth preview (FigCapturePreviewSinkPipeline 0x1b0a040dc):
-             * without OTA AppleDepth MLModel CMM-OS26, BWVideoDepthInferenceConfiguration leaves
-             * outputDimensions 0x0 and BWVideoDepthNode crashes cameracaptured in BWPixelBufferPool
-             * ("no format provided") when switching to the Front camera. V57AP CMCapture populates
-             * FigCapturePreviewSinkPipelineConfiguration ivars from these verified selectors on
-             * FigCaptureVideoPreviewSinkConfiguration / FigCaptureSourceConfiguration /
-             * FigVideoCaptureConnectionConfiguration. */
+            /* Disable monocular video depth preview & Front depth delivery (Depth:1 hdis/0x0):
+             * without OTA AppleDepth MLModel or hardware depth sensor, BWGraph _resolveFormats:
+             * throws an uncaught NSException on Front switch when _depthDataDeliveryEnabled /
+             * _depthDataFormat is populated directly by FigCaptureSourceConfiguration initWithXPCEncoding:. */
             n += fuxi_hook_bool_property(classes[i], "depthDataDeliveryEnabled",
                                          "setDepthDataDeliveryEnabled:");
             n += fuxi_hook_bool_property(classes[i], "portraitAutoSuggestEnabled",
                                          "setPortraitAutoSuggestEnabled:");
+            n += fuxi_hook_bool_property(classes[i], "embedsDepthDataInImage",
+                                         "setEmbedsDepthDataInImage:");
+            n += fuxi_hook_nil_obj_property(classes[i], "depthDataFormat",
+                                            "setDepthDataFormat:");
+            /* Disable Live Photo (Iris) movie ring buffer (BWIrisStagingNode): without AppleAVE
+             * hardware video encoding, BWIrisStagingNode times out after 2.0s in
+             * waitUntilReadyToReceiveRequestsWithTimeout:, blocking StillImageCaptureNow and
+             * leaving shutter button disabled (CaptureUnavailable) while burning ~150 MB RAM. */
+            n += fuxi_hook_bool_property(classes[i], "irisMovieCaptureEnabled",
+                                         "setIrisMovieCaptureEnabled:");
+            if (strcmp(name, "FigCaptureSourceConfiguration") == 0 ||
+                strcmp(name, "FigCaptureVideoPreviewSinkConfiguration") == 0 ||
+                strcmp(name, "FigCaptureIrisSinkConfiguration") == 0) {
+                n += fuxi_hook_xpc_init_sanitize(classes[i]);
+            }
             if (n) {
                 hooked += n;
-                if (touched++ < 24) fuxi_cam_log("smart-style/depth off: %s (%u methods)", name, n);
+                if (touched++ < 24) fuxi_cam_log("smart-style/depth/iris off: %s (%u methods)", name, n);
             }
         }
         free(classes);
-        fuxi_cam_log("smart-style/depth off: %u methods in %u classes (scanned %u)", hooked, touched, classCount);
+        fuxi_cam_log("smart-style/depth/iris off: %u methods in %u classes (scanned %u)", hooked, touched, classCount);
     });
 }
 
