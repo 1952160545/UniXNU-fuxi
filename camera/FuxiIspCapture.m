@@ -1857,13 +1857,22 @@ static void fuxi_disable_smart_style_rendering(void) {
                                                  "setSmartStyleRenderingEnabled:");
             n += fuxi_hook_bool_property(classes[i], "smartStyleReversibilityEnabled",
                                          "setSmartStyleReversibilityEnabled:");
+            /* Also disable monocular video depth preview (FigCapturePreviewSinkPipeline 0x1b0a04148
+             * / 0x1b0a041cc / 0x1b0a045fc): without OTA AppleDepth MLModel CMM-OS26,
+             * BWVideoDepthInferenceConfiguration.m:603 leaves outputDimensions 0x0 and
+             * BWVideoDepthNode crashes cameracaptured in BWPixelBufferPool ("no format provided")
+             * when switching to the Front camera. */
+            n += fuxi_hook_bool_property(classes[i], "previewDepthDataDeliveryEnabled",
+                                         "setPreviewDepthDataDeliveryEnabled:");
+            n += fuxi_hook_bool_property(classes[i], "portraitPreviewForegroundBlurEnabled",
+                                         "setPortraitPreviewForegroundBlurEnabled:");
             if (n) {
                 hooked += n;
-                if (touched++ < 8) fuxi_cam_log("smart-style off: %s (%u methods)", name, n);
+                if (touched++ < 12) fuxi_cam_log("smart-style/depth off: %s (%u methods)", name, n);
             }
         }
         free(classes);
-        fuxi_cam_log("smart-style off: %u methods in %u classes (scanned %u)", hooked, touched, classCount);
+        fuxi_cam_log("smart-style/depth off: %u methods in %u classes (scanned %u)", hooked, touched, classCount);
     });
 }
 

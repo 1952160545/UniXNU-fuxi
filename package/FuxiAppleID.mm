@@ -253,7 +253,9 @@ static NSDictionary *fuxi_fetch_unicorn_anisette(void) {
     addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     addr.sin_port = htons(6969);
     if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
+        int err = errno;
         close(fd);
+        os_log_error(gLog, "FuxiAppleID: fpengine connect(127.0.0.1:6969) failed errno=%d", err);
         return nil;
     }
     const char *req = "GET /anisette HTTP/1.1\r\nHost: 127.0.0.1:6969\r\nConnection: close\r\n\r\n";
@@ -267,12 +269,18 @@ static NSDictionary *fuxi_fetch_unicorn_anisette(void) {
     close(fd);
     NSData *sep = [@"\r\n\r\n" dataUsingEncoding:NSUTF8StringEncoding];
     NSRange r = [resp rangeOfData:sep options:0 range:NSMakeRange(0, resp.length)];
-    if (r.location == NSNotFound) return nil;
+    if (r.location == NSNotFound) {
+        os_log_error(gLog, "FuxiAppleID: fpengine /anisette malformed resp len=%lu", (unsigned long)resp.length);
+        return nil;
+    }
     NSData *body = [resp subdataWithRange:NSMakeRange(NSMaxRange(r), resp.length - NSMaxRange(r))];
     id obj = [NSJSONSerialization JSONObjectWithData:body options:0 error:nil];
     if ([obj isKindOfClass:NSDictionary.class] && [obj[@"ok"] boolValue]) {
         return (NSDictionary *)obj;
     }
+    NSString *bodyPreview = [[NSString alloc] initWithData:body encoding:NSUTF8StringEncoding] ?: @"<binary>";
+    if (bodyPreview.length > 160) bodyPreview = [bodyPreview substringToIndex:160];
+    os_log_error(gLog, "FuxiAppleID: fpengine /anisette not-ok body=%{public}@", bodyPreview);
     return nil;
 }
 
@@ -452,10 +460,12 @@ static id fuxi_aa_response_init(id self, SEL _cmd, NSHTTPURLResponse *httpResp, 
 // ============================================================================
 static IMP gOrigAkAniErr, gOrigAkAniComp, gOrigAkAniReqErr, gOrigAkAniReqComp;
 static IMP gOrigAkFetchErr, gOrigAkFetchComp, gOrigAkPrivFetchErr, gOrigAkPrivFetchComp;
+static IMP gOrigAkNativeRinfo, gOrigAkNativeDsid, gOrigAkNativeBaa;
 static IMP gOrigAkSessGenTask, gOrigAkSessGenReq;
 static IMP gOrigNsDataTask, gOrigNsDataTaskComp, gOrigAaDevProvAdd;
 static BOOL gHookedAkAniErr, gHookedAkAniComp, gHookedAkAniReqErr, gHookedAkAniReqComp;
 static BOOL gHookedAkFetchErr, gHookedAkFetchComp, gHookedAkPrivFetchErr, gHookedAkPrivFetchComp;
+static BOOL gHookedAkNativeRinfo, gHookedAkNativeDsid, gHookedAkNativeBaa;
 static BOOL gHookedAkSessGenTask, gHookedAkSessGenReq;
 static BOOL gHookedNsDataTask, gHookedNsDataTaskComp, gHookedAaDevProvAdd;
 
@@ -512,8 +522,7 @@ static id fuxi_make_ak_anisette_data(NSDictionary **outDict) {
     if (!ani) return nil;
     Class cls = objc_getClass("AKAnisetteData");
     if (!cls) return nil;
-    id obj = ((id (*)(id, SEL))objc_msgSend)((id)cls, sel_registerName("alloc"));
-    obj = ((id (*)(id, SEL))objc_msgSend)(obj, sel_registerName("init"));
+    id obj = [[cls alloc] init];
     if (!obj) return nil;
     NSString *mid = ani[@"X-Apple-I-MD-M"];
     NSString *otp = ani[@"X-Apple-I-MD"];
@@ -523,6 +532,33 @@ static id fuxi_make_ak_anisette_data(NSDictionary **outDict) {
     if (otp) ((void (*)(id, SEL, id))objc_msgSend)(obj, sel_registerName("setOneTimePassword:"), otp);
     ((void (*)(id, SEL, unsigned long long))objc_msgSend)(obj, sel_registerName("setRoutingInfo:"), rinfo);
     return obj;
+}
+
+static id fuxi_ak_native_rinfo(id self, SEL _cmd, NSError **err) {
+    id d = fuxi_make_ak_anisette_data(NULL);
+    if (d) {
+        if (err) *err = nil;
+        os_log_error(gLog, "FuxiAppleID: AKNativeAnisetteService(rinfo) -> Unicorn OK");
+        return d;
+    }
+    return ((id (*)(id, SEL, NSError **))gOrigAkNativeRinfo)(self, _cmd, err);
+}
+
+static id fuxi_ak_native_dsid(id self, SEL _cmd, uint64_t dsid, NSError **err) {
+    id d = fuxi_make_ak_anisette_data(NULL);
+    if (d) {
+        if (err) *err = nil;
+        os_log_error(gLog, "FuxiAppleID: AKNativeAnisetteService(dsid=%llu) -> Unicorn OK", (unsigned long long)dsid);
+        return d;
+    }
+    return ((id (*)(id, SEL, uint64_t, NSError **))gOrigAkNativeDsid)(self, _cmd, dsid, err);
+}
+
+static void fuxi_ak_native_should_baa(id self, SEL _cmd, void (^completion)(BOOL)) {
+    (void)self;
+    (void)_cmd;
+    os_log_error(gLog, "FuxiAppleID: AKNativeAnisetteService(_shouldAddBAAV1Headers) -> NO");
+    if (completion) completion(NO);
 }
 
 static id fuxi_ak_ani_err(id self, SEL _cmd, NSError **err) {
@@ -643,8 +679,35 @@ static NSDictionary *fuxi_ak_sess_gen_req(id self, SEL _cmd, NSURLRequest *req, 
     return fuxi_patch_ak_headers(hdrs, req.URL);
 }
 
-static IMP gOrigAkUrlSessHdrs;
-static BOOL gHookedAkUrlSessHdrs;
+static IMP gOrigAkUrlSessHdrs, gOrigAkUrlSessReqOrHdrs;
+static BOOL gHookedAkUrlSessHdrs, gHookedAkUrlSessReqOrHdrs;
+
+static void fuxi_patch_anisette_hdr_dict(NSMutableDictionary *m, NSDictionary *ani) {
+    if (!m) return;
+    for (NSString *k in [m.allKeys copy]) {
+        NSString *lk = k.lowercaseString;
+        if ([lk hasPrefix:@"x-apple-baa"] || [lk isEqualToString:@"x-apple-i-device-type"]) {
+            [m removeObjectForKey:k];
+        }
+    }
+    if (ani) {
+        if (ani[@"X-Apple-I-MD"]) m[@"X-Apple-I-MD"] = ani[@"X-Apple-I-MD"];
+        if (ani[@"X-Apple-I-MD-M"]) m[@"X-Apple-I-MD-M"] = ani[@"X-Apple-I-MD-M"];
+        if (ani[@"X-Apple-I-MD-RINFO"]) m[@"X-Apple-I-MD-RINFO"] = ani[@"X-Apple-I-MD-RINFO"];
+        if (ani[@"X-Mme-Device-Id"]) m[@"X-Mme-Device-Id"] = ani[@"X-Mme-Device-Id"];
+    }
+    m[@"X-Apple-I-MD-LU"] = @"53B61E30966EFBBD6F15539294FF5FA753B61E30966EFBBD6F15539294FF5FA7";
+}
+
+static NSURLRequest *fuxi_patch_anisette_urlreq(NSURLRequest *req, NSDictionary *ani) {
+    if (!req) return req;
+    NSMutableURLRequest *mreq = [req isKindOfClass:NSMutableURLRequest.class]
+        ? (NSMutableURLRequest *)req : [req mutableCopy];
+    NSMutableDictionary *m = mreq.allHTTPHeaderFields ? [mreq.allHTTPHeaderFields mutableCopy] : [NSMutableDictionary dictionary];
+    fuxi_patch_anisette_hdr_dict(m, ani);
+    mreq.allHTTPHeaderFields = m;
+    return mreq;
+}
 
 static void fuxi_ak_urlsess_hdrs(id self, SEL _cmd, NSURLSession *sess, NSURLSessionTask *task,
                                  NSURLResponse *resp, void (^completion)(BOOL, NSDictionary *)) {
@@ -652,25 +715,56 @@ static void fuxi_ak_urlsess_hdrs(id self, SEL _cmd, NSURLSession *sess, NSURLSes
     void (^wrapped)(BOOL, NSDictionary *) = ^(BOOL ok, NSDictionary *hdrs) {
         NSMutableDictionary *m = hdrs ? [hdrs mutableCopy] : [NSMutableDictionary dictionary];
         NSString *baaErr = m[@"x-apple-baa-error"] ?: m[@"X-Apple-BAA-Error"] ?: @"";
-        for (NSString *k in [m.allKeys copy]) {
-            NSString *lk = k.lowercaseString;
-            if ([lk hasPrefix:@"x-apple-baa"] || [lk isEqualToString:@"x-apple-i-device-type"]) {
-                [m removeObjectForKey:k];
-            }
-        }
-        if (!m[@"X-Apple-I-MD-LU"]) {
-            m[@"X-Apple-I-MD-LU"] = @"53B61E30966EFBBD6F15539294FF5FA753B61E30966EFBBD6F15539294FF5FA7";
-        }
+        NSDictionary *ani = fuxi_fetch_unicorn_anisette();
+        fuxi_patch_anisette_hdr_dict(m, ani);
         NSArray *ks = [m.allKeys sortedArrayUsingSelector:@selector(compare:)];
         NSString *md = m[@"X-Apple-I-MD"];
         NSString *mdm = m[@"X-Apple-I-MD-M"];
-        os_log_error(gLog, "FuxiAppleID: AKURLSessHdrs(clean) ok=%d strippedBaaErr=%{public}@ mdLen=%lu mdmLen=%lu rinfo=%{public}@ url=%{public}@ keys=%{public}@",
+        os_log_error(gLog, "FuxiAppleID: AKURLSessHdrs(clean) ok=%d strippedBaaErr=%{public}@ mdLen=%lu mdmLen=%lu rinfo=%{public}@ dev=%{public}@ url=%{public}@ keys=%{public}@",
                ok ? 1 : 0, baaErr, (unsigned long)md.length, (unsigned long)mdm.length,
-               m[@"X-Apple-I-MD-RINFO"] ?: @"",
+               m[@"X-Apple-I-MD-RINFO"] ?: @"", m[@"X-Mme-Device-Id"] ?: @"",
                url.absoluteString ?: @"", [ks componentsJoinedByString:@","]);
         if (completion) completion(ok, m);
     };
     ((void (*)(id, SEL, NSURLSession *, NSURLSessionTask *, NSURLResponse *, void (^)(BOOL, NSDictionary *)))gOrigAkUrlSessHdrs)(
+        self, _cmd, sess, task, resp, wrapped);
+}
+
+static void fuxi_ak_urlsess_req_or_hdrs(id self, SEL _cmd, NSURLSession *sess, NSURLSessionTask *task,
+                                        NSURLResponse *resp, void (^completion)(BOOL, id, id)) {
+    NSURL *url = task.currentRequest.URL ?: task.originalRequest.URL;
+    void (^wrapped)(BOOL, id, id) = ^(BOOL ok, id arg1, id arg2) {
+        id out1 = arg1;
+        id out2 = arg2;
+        if (ok) {
+            NSDictionary *ani = fuxi_fetch_unicorn_anisette();
+            if ([arg1 isKindOfClass:NSDictionary.class]) {
+                NSMutableDictionary *m = [(NSDictionary *)arg1 mutableCopy];
+                fuxi_patch_anisette_hdr_dict(m, ani);
+                out1 = m;
+            } else if ([arg1 isKindOfClass:NSURLRequest.class]) {
+                out1 = fuxi_patch_anisette_urlreq((NSURLRequest *)arg1, ani);
+            }
+            if ([arg2 isKindOfClass:NSDictionary.class]) {
+                NSMutableDictionary *m = [(NSDictionary *)arg2 mutableCopy];
+                fuxi_patch_anisette_hdr_dict(m, ani);
+                out2 = m;
+            } else if ([arg2 isKindOfClass:NSURLRequest.class]) {
+                out2 = fuxi_patch_anisette_urlreq((NSURLRequest *)arg2, ani);
+            }
+            NSDictionary *logDict = [out1 isKindOfClass:NSDictionary.class] ? (NSDictionary *)out1
+                : ([out2 isKindOfClass:NSDictionary.class] ? (NSDictionary *)out2 : nil);
+            os_log_error(gLog, "FuxiAppleID: AKURLSessReqOrHdrs(clean) ok=%d mdLen=%lu mdmLen=%lu rinfo=%{public}@ dev=%{public}@ url=%{public}@",
+                   ok ? 1 : 0,
+                   (unsigned long)[logDict[@"X-Apple-I-MD"] length],
+                   (unsigned long)[logDict[@"X-Apple-I-MD-M"] length],
+                   logDict[@"X-Apple-I-MD-RINFO"] ?: @"",
+                   logDict[@"X-Mme-Device-Id"] ?: @"",
+                   url.absoluteString ?: @"");
+        }
+        if (completion) completion(ok, out1, out2);
+    };
+    ((void (*)(id, SEL, NSURLSession *, NSURLSessionTask *, NSURLResponse *, void (^)(BOOL, id, id)))gOrigAkUrlSessReqOrHdrs)(
         self, _cmd, sess, task, resp, wrapped);
 }
 
@@ -1172,6 +1266,41 @@ static void fuxi_install_hooks(void) {
     if (gRoles & kRoleAnisette) {
         Class akSess = objc_getClass("AKAppleIDSession");
         fuxi_swizzle(akSess, "URLSession:task:getAppleIDHeadersForResponse:completionHandler:", (IMP)fuxi_ak_urlsess_hdrs, &gOrigAkUrlSessHdrs, &gHookedAkUrlSessHdrs, "-[AKAppleIDSession URLSession:task:getAppleIDHeadersForResponse:completionHandler:]");
+        fuxi_swizzle(akSess, "URLSession:task:getAppleIDRequestOrHeadersForResponse:completionHandler:", (IMP)fuxi_ak_urlsess_req_or_hdrs, &gOrigAkUrlSessReqOrHdrs, &gHookedAkUrlSessReqOrHdrs, "-[AKAppleIDSession URLSession:task:getAppleIDRequestOrHeadersForResponse:completionHandler:]");
+
+        /* Inside akd, every system-wide Anisette lookup converges on AKNativeAnisetteService.
+         * Without SEP, ADIGetIDMSRouting fails with -45059 and triggers 60s provisioning timeouts.
+         * Serve real CoreADI tickets directly from on-device fuxi-fpengine (127.0.0.1:6969/anisette). */
+        Class nativeAni = objc_getClass("AKNativeAnisetteService");
+        if (nativeAni) {
+            fuxi_swizzle(nativeAni, "_tq_anisetteDataWithRoutingInfoForLastKnownDSIDWithError:", (IMP)fuxi_ak_native_rinfo, &gOrigAkNativeRinfo, &gHookedAkNativeRinfo, "-[AKNativeAnisetteService _tq_anisetteDataWithRoutingInfoForLastKnownDSIDWithError:]");
+            fuxi_swizzle(nativeAni, "_tq_anisetteDataForDSID:withError:", (IMP)fuxi_ak_native_dsid, &gOrigAkNativeDsid, &gHookedAkNativeDsid, "-[AKNativeAnisetteService _tq_anisetteDataForDSID:withError:]");
+            fuxi_swizzle(nativeAni, "_shouldAddBAAV1HeadersWithCompletion:", (IMP)fuxi_ak_native_should_baa, &gOrigAkNativeBaa, &gHookedAkNativeBaa, "-[AKNativeAnisetteService _shouldAddBAAV1HeadersWithCompletion:]");
+        }
+
+        /* Also hook client-side AKAnisetteProvisioningController selectors (V57AP iOS 27 DSC verified)
+         * so Preferences/appleaccountd/accountsd/amsaccountsd never stall on com.apple.ak.anisette.xpc. */
+        Class ani = objc_getClass("AKAnisetteProvisioningController");
+        if (ani) {
+            struct { const char *sel; IMP imp; IMP *orig; BOOL *flag; } kAni[] = {
+                { "anisetteDataWithError:", (IMP)fuxi_ak_ani_err, &gOrigAkAniErr, &gHookedAkAniErr },
+                { "anisetteDataWithCompletion:", (IMP)fuxi_ak_ani_comp, &gOrigAkAniComp, &gHookedAkAniComp },
+                { "anisetteDataForURLRequest:error:", (IMP)fuxi_ak_ani_req_err, &gOrigAkAniReqErr, &gHookedAkAniReqErr },
+                { "anisetteDataForURLRequest:completion:", (IMP)fuxi_ak_ani_req_comp, &gOrigAkAniReqComp, &gHookedAkAniReqComp },
+                { "fetchAnisetteDataAndProvisionIfNecessary:error:", (IMP)fuxi_ak_fetch_err, &gOrigAkFetchErr, &gHookedAkFetchErr },
+                { "fetchAnisetteDataAndProvisionIfNecessary:withCompletion:", (IMP)fuxi_ak_fetch_comp, &gOrigAkFetchComp, &gHookedAkFetchComp },
+                { "_fetchAnisetteDataAndProvisionIfNecessary:error:", (IMP)fuxi_ak_priv_fetch_err, &gOrigAkPrivFetchErr, &gHookedAkPrivFetchErr },
+                { "_fetchAnisetteDataAndProvisionIfNecessary:withCompletion:", (IMP)fuxi_ak_priv_fetch_comp, &gOrigAkPrivFetchComp, &gHookedAkPrivFetchComp },
+            };
+            for (size_t i = 0; i < sizeof(kAni) / sizeof(kAni[0]); ++i) {
+                fuxi_swizzle(ani, kAni[i].sel, kAni[i].imp, kAni[i].orig, kAni[i].flag, kAni[i].sel);
+            }
+        }
+
+        Class devProv = objc_getClass("AADeviceProvisioningSession");
+        if (devProv) {
+            fuxi_swizzle(devProv, "addDeviceProvisioningData:sendEmpty:", (IMP)fuxi_aa_dev_prov_add, &gOrigAaDevProvAdd, &gHookedAaDevProvAdd, "-[AADeviceProvisioningSession addDeviceProvisioningData:sendEmpty:]");
+        }
     }
 
     if (gRoles & kRoleMescal) {
