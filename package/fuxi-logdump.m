@@ -38,6 +38,7 @@ static const char *const kDefaultProcesses[] = {
     "audiomxd", "VirtualAudio", "mediaserverd",
     "hapticd", "mediaplaybackd", "AudioConverterService", "voicememod",
     "cameracaptured", "Camera", "Files", "Weather", "backboardd",
+    "Journal", "Podcasts", "MobileStore", "Freeform", "Translate",
     "Setup", "budd", "mobileactivationd", "purplebuddy",
     "akd", "Preferences", "accountsd", "appleaccountd",
     "amsaccountsd", "adid", "absd", "fuxi-anisetted", "fairplayd.H2",
@@ -140,6 +141,8 @@ static bool urgent(const char *text)
         "FuxiAppleID", "AARequest", "AAResponse", "AAAbsintheSigner", "AKURLSessHdrs", "AKSessionHeaders",
         "AKAnisette", "AIASSession", "WireReq", "fuxi-anisetted", "anisette", "AuthKit", "AppleAccount", "GrandSlam",
         "AKAuthentication", "authkit", "fairplay",
+        "PencilKit", "InstalledApps", "SettingsHost", "AppSystemSettings",
+        "AMSBag", "AMSError", "Journaling", "Moments", "Freeform", "Podcasts", "MobileStore", "Translate",
     };
     for (unsigned i = 0; i < sizeof words / sizeof words[0]; ++i) if (strstr(text, words[i])) return true;
     return false;

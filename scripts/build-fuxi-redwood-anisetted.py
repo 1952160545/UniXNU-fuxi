@@ -167,14 +167,15 @@ def build_apple_auth(work: Path, sdk: str, mbed_inc: Path, patch_path: Path, out
     with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex:
         objs = list(ex.map(compile_one, APPLE_AUTH_CORE_SOURCES))
 
-    tmp_lib = work / 'libapple_auth_adi.a'
+    tmp_lib = obj_dir / 'libapple_auth_adi.a'
     subprocess.run(['libtool', '-static', '-o', str(tmp_lib), *[str(o) for o in objs]], check=True)
     lipo = subprocess.check_output(['lipo', '-info', str(tmp_lib)], text=True).strip()
     print(f'Built apple-auth ADI+Store archive: {lipo}')
     if 'arm64e' not in lipo:
         raise SystemExit(f'Expected arm64e libapple_auth_adi.a, got: {lipo}')
 
-    shutil.copy2(tmp_lib, out_lib)
+    if tmp_lib.resolve() != out_lib.resolve():
+        shutil.copy2(tmp_lib, out_lib)
     if out_inc.exists():
         shutil.rmtree(out_inc)
     shutil.copytree(src_dir / 'include/apple_auth', out_inc / 'apple_auth')
