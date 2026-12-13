@@ -15,6 +15,7 @@
 #import <CoreMedia/CoreMedia.h>
 #import <CoreVideo/CoreVideo.h>
 #include <dlfcn.h>
+#include <objc/runtime.h>
 #include <os/lock.h>
 #include <os/log.h>
 #include <stdarg.h>
@@ -1366,6 +1367,76 @@ static const FuxiFigCaptureDeviceVTable kFuxiDeviceVTable = {
 };
 
 /* ============================================================================
+ * Smart Style (Photographic Styles) rendering is not supported on this mock ISP.
+ *
+ * V57 AVCaptureSession.plist advertises SmartStyleRenderingSupported=YES in
+ * MultiStream/AVCaptureDeviceFormats/Common, so Camera.app requests
+ * smartStyleRenderingEnabled. FigCaptureCameraSourcePipeline (CMCapture 0x1b048c2fc:
+ * cfg[0x14c]==1 && cfg[0x20]!=3 -> sub_1b048fe00) then builds BWSmartStyleLearningNode,
+ * whose -_initVMRefinerInference needs the OTA-only ANSTKit VMRefiner model and fails
+ * (preparationStatus=-31701 -> BWSmartStyleLearningNode.m:476 -12780 -> graph -12786),
+ * so the session never starts and Camera.app loops on runtime-error recovery until it
+ * aborts. Inside cameracaptured (the only process that loads this plugin) the server-side
+ * capture configuration objects answer smartStyle*Enabled = NO, which is the graph an
+ * iPhone without Photographic Styles builds.
+ * ============================================================================ */
+static BOOL fuxi_smart_style_off_getter(id self, SEL _cmd) {
+    (void)self; (void)_cmd;
+    return NO;
+}
+
+static unsigned fuxi_hook_bool_property(Class cls, const char *getterName, const char *setterName) {
+    unsigned hooked = 0;
+    Method getter = class_getInstanceMethod(cls, sel_registerName(getterName));
+    if (getter && class_getInstanceMethod(class_getSuperclass(cls), sel_registerName(getterName)) != getter) {
+        const char *types = method_getTypeEncoding(getter);
+        if (types && (types[0] == 'B' || types[0] == 'c') && method_getNumberOfArguments(getter) == 2) {
+            method_setImplementation(getter, (IMP)fuxi_smart_style_off_getter);
+            hooked++;
+        }
+    }
+    Method setter = class_getInstanceMethod(cls, sel_registerName(setterName));
+    if (setter && class_getInstanceMethod(class_getSuperclass(cls), sel_registerName(setterName)) != setter &&
+        method_getNumberOfArguments(setter) == 3) {
+        typedef void (*FuxiBoolSetter)(id, SEL, BOOL);
+        FuxiBoolSetter original = (FuxiBoolSetter)method_getImplementation(setter);
+        SEL setterSel = method_getName(setter);
+        IMP replacement = imp_implementationWithBlock(^(id obj, BOOL value) {
+            (void)value;
+            original(obj, setterSel, NO);
+        });
+        method_setImplementation(setter, replacement);
+        hooked++;
+    }
+    return hooked;
+}
+
+static void fuxi_disable_smart_style_rendering(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        unsigned classCount = 0, hooked = 0, touched = 0;
+        Class __unsafe_unretained *classes = objc_copyClassList(&classCount);
+        for (unsigned i = 0; classes && i < classCount; i++) {
+            const char *name = class_getName(classes[i]);
+            if (!name || !(strncmp(name, "FigCapture", 10) == 0 || strncmp(name, "BW", 2) == 0 ||
+                           strncmp(name, "CMCapture", 9) == 0)) {
+                continue;
+            }
+            unsigned n = fuxi_hook_bool_property(classes[i], "smartStyleRenderingEnabled",
+                                                 "setSmartStyleRenderingEnabled:");
+            n += fuxi_hook_bool_property(classes[i], "smartStyleReversibilityEnabled",
+                                         "setSmartStyleReversibilityEnabled:");
+            if (n) {
+                hooked += n;
+                if (touched++ < 8) fuxi_cam_log("smart-style off: %s (%u methods)", name, n);
+            }
+        }
+        free(classes);
+        fuxi_cam_log("smart-style off: %u methods in %u classes (scanned %u)", hooked, touched, classCount);
+    });
+}
+
+/* ============================================================================
  * Public entry point called by CMCapture.framework via dlsym
  * ============================================================================ */
 __attribute__((visibility("default")))
@@ -1374,6 +1445,7 @@ OSStatus ISPCaptureDeviceCreate(CFAllocatorRef allocator, CFDictionaryRef option
     if (!deviceOut) return kFuxiErrParam;
     *deviceOut = NULL;
     if (!fuxi_resolve_symbols()) return kFuxiErrNotSupported;
+    fuxi_disable_smart_style_rendering();
 
     @autoreleasepool {
         FuxiBaseObjectRef dev = NULL;
