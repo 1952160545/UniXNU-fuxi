@@ -462,29 +462,182 @@ static IMP gOrigAkAniErr, gOrigAkAniComp, gOrigAkAniReqErr, gOrigAkAniReqComp;
 static IMP gOrigAkFetchErr, gOrigAkFetchComp, gOrigAkPrivFetchErr, gOrigAkPrivFetchComp;
 static IMP gOrigAkNativeRinfo, gOrigAkNativeDsid, gOrigAkNativeBaa;
 static IMP gOrigAkSessGenTask, gOrigAkSessGenReq;
-static IMP gOrigNsDataTask, gOrigNsDataTaskComp, gOrigAaDevProvAdd;
+static IMP gOrigNsDataTask, gOrigNsDataTaskComp, gOrigNsLocalDataTask, gOrigNsLocalDataTaskComp, gOrigAaDevProvAdd;
 static BOOL gHookedAkAniErr, gHookedAkAniComp, gHookedAkAniReqErr, gHookedAkAniReqComp;
 static BOOL gHookedAkFetchErr, gHookedAkFetchComp, gHookedAkPrivFetchErr, gHookedAkPrivFetchComp;
 static BOOL gHookedAkNativeRinfo, gHookedAkNativeDsid, gHookedAkNativeBaa;
 static BOOL gHookedAkSessGenTask, gHookedAkSessGenReq;
-static BOOL gHookedNsDataTask, gHookedNsDataTaskComp, gHookedAaDevProvAdd;
+static BOOL gHookedNsDataTask, gHookedNsDataTaskComp, gHookedNsLocalDataTask, gHookedNsLocalDataTaskComp, gHookedAaDevProvAdd;
+
+static NSString *const kFuxiMdLuFallback = @"53B61E30966EFBBD6F15539294FF5FA753B61E30966EFBBD6F15539294FF5FA7";
+static NSString *const kFuxiClientInfoFallback = @"<MacBookPro13,3> <Mac OS X;26.6;25F84> <com.apple.AuthKit/1 (com.apple.akd/1.0)>";
+
+static void fuxi_strip_baa_keys(NSMutableDictionary *dict) {
+    if (!dict) return;
+    for (id k in [dict.allKeys copy]) {
+        if (![k isKindOfClass:NSString.class]) continue;
+        NSString *lk = [(NSString *)k lowercaseString];
+        if ([lk hasPrefix:@"x-apple-baa"] || [lk isEqualToString:@"x-apple-i-device-type"]) {
+            [dict removeObjectForKey:k];
+        }
+    }
+}
+
+static void fuxi_set_ci_dict_value(NSMutableDictionary *dict, NSString *canonicalKey, id value) {
+    if (!dict || !canonicalKey || !value) return;
+    NSString *target = canonicalKey.lowercaseString;
+    for (id k in [dict.allKeys copy]) {
+        if ([k isKindOfClass:NSString.class] && [[(NSString *)k lowercaseString] isEqualToString:target] &&
+            ![(NSString *)k isEqualToString:canonicalKey]) {
+            [dict removeObjectForKey:k];
+        }
+    }
+    dict[canonicalKey] = value;
+}
+
+static id fuxi_get_ci_dict_value(NSDictionary *dict, NSString *key) {
+    if (!dict || !key) return nil;
+    id exact = dict[key];
+    if (exact) return exact;
+    NSString *target = key.lowercaseString;
+    for (id k in dict.allKeys) {
+        if ([k isKindOfClass:NSString.class] && [[(NSString *)k lowercaseString] isEqualToString:target]) {
+            return dict[k];
+        }
+    }
+    return nil;
+}
+
+static void fuxi_patch_gsa_header_dict(NSMutableDictionary *m, NSDictionary *ani, BOOL isGsa) {
+    if (!m) return;
+    fuxi_strip_baa_keys(m);
+    NSString *mdLu = ani[@"X-Apple-I-MD-LU"] ?: kFuxiMdLuFallback;
+    NSString *clientInfo = ani[@"X-MMe-Client-Info"] ?: kFuxiClientInfoFallback;
+    NSString *srlNo = ani[@"X-Apple-I-SRL-NO"] ?: @"0";
+    if (ani) {
+        if (ani[@"X-Apple-I-MD"]) fuxi_set_ci_dict_value(m, @"X-Apple-I-MD", ani[@"X-Apple-I-MD"]);
+        if (ani[@"X-Apple-I-MD-M"]) fuxi_set_ci_dict_value(m, @"X-Apple-I-MD-M", ani[@"X-Apple-I-MD-M"]);
+        if (ani[@"X-Apple-I-MD-RINFO"]) fuxi_set_ci_dict_value(m, @"X-Apple-I-MD-RINFO", ani[@"X-Apple-I-MD-RINFO"]);
+        if (ani[@"X-Mme-Device-Id"]) fuxi_set_ci_dict_value(m, @"X-Mme-Device-Id", ani[@"X-Mme-Device-Id"]);
+    }
+    fuxi_set_ci_dict_value(m, @"X-Apple-I-MD-LU", mdLu);
+    if (isGsa) {
+        fuxi_set_ci_dict_value(m, @"X-Apple-I-SRL-NO", srlNo);
+        fuxi_set_ci_dict_value(m, @"X-MMe-Client-Info", clientInfo);
+    }
+}
 
 static NSURLRequest *fuxi_apply_wire_headers(NSURLRequest *req) {
     if (!req || !req.URL) return req;
+    NSString *host = req.URL.host ?: @"";
     NSString *urlStr = req.URL.absoluteString ?: @"";
-    BOOL isTarget = [urlStr containsString:@"/setup/signin/v2/login"] ||
-                    [urlStr containsString:@"/setup/prefpane/"] ||
-                    [urlStr containsString:@"/setup/iosbuddy/"] ||
-                    [urlStr containsString:@"/setup/authenticate"] ||
-                    [urlStr containsString:@"absinthe"];
-    if (!isTarget) return req;
-    NSDictionary *hdrs = req.allHTTPHeaderFields ?: @{};
-    NSArray *ks = [hdrs.allKeys sortedArrayUsingSelector:@selector(compare:)];
+    BOOL isGsa = [host hasSuffix:@"gsa.apple.com"] ||
+                 [urlStr containsString:@"/grandslam/GsService2"];
+    BOOL isSetup = [urlStr containsString:@"/setup/signin/v2/login"] ||
+                   [urlStr containsString:@"/setup/prefpane/"] ||
+                   [urlStr containsString:@"/setup/iosbuddy/"] ||
+                   [urlStr containsString:@"/setup/authenticate"] ||
+                   [urlStr containsString:@"absinthe"];
+    if (!isGsa && !isSetup) return req;
+    if ([urlStr containsString:@"/GsService2/lookup"] ||
+        [urlStr containsString:@"midStartProvisioning"] ||
+        [urlStr containsString:@"midFinishProvisioning"]) {
+        return req;
+    }
+
+    NSMutableURLRequest *mreq = [req isKindOfClass:NSMutableURLRequest.class]
+        ? (NSMutableURLRequest *)req : [req mutableCopy];
+    int cpdPatched = 0;
+    NSString *cpdKeysStr = @"";
+    NSDictionary *ani = (gRoles & kRoleAnisette) ? fuxi_fetch_unicorn_anisette() : nil;
+    if (ani) {
+        NSString *md = ani[@"X-Apple-I-MD"];
+        NSString *mdm = ani[@"X-Apple-I-MD-M"];
+        NSString *rinfo = ani[@"X-Apple-I-MD-RINFO"];
+        NSString *devId = ani[@"X-Mme-Device-Id"];
+        NSString *mdLu = ani[@"X-Apple-I-MD-LU"] ?: kFuxiMdLuFallback;
+        NSString *clientInfo = ani[@"X-MMe-Client-Info"] ?: kFuxiClientInfoFallback;
+        NSString *srlNo = ani[@"X-Apple-I-SRL-NO"] ?: @"0";
+
+        NSMutableDictionary *hdrs = mreq.allHTTPHeaderFields
+            ? [mreq.allHTTPHeaderFields mutableCopy] : [NSMutableDictionary dictionary];
+        fuxi_patch_gsa_header_dict(hdrs, ani, isGsa);
+        if (isGsa) {
+            fuxi_set_ci_dict_value(hdrs, @"X-Apple-I-Client-Time", fuxi_iso_utc_now());
+        }
+        mreq.allHTTPHeaderFields = hdrs;
+
+        if (isGsa && mreq.HTTPBody.length > 0 && mreq.HTTPBody.length < 65536) {
+            NSPropertyListFormat fmt = NSPropertyListXMLFormat_v1_0;
+            id plist = [NSPropertyListSerialization propertyListWithData:mreq.HTTPBody
+                                                                 options:NSPropertyListMutableContainersAndLeaves
+                                                                  format:&fmt
+                                                                   error:nil];
+            if ([plist isKindOfClass:NSMutableDictionary.class]) {
+                NSMutableDictionary *root = (NSMutableDictionary *)plist;
+                id reqDict = root[@"Request"];
+                if ([reqDict isKindOfClass:NSMutableDictionary.class]) {
+                    id cpdObj = reqDict[@"cpd"];
+                    if ([cpdObj isKindOfClass:NSMutableDictionary.class]) {
+                        NSMutableDictionary *cpd = (NSMutableDictionary *)cpdObj;
+                        fuxi_strip_baa_keys(cpd);
+                        if (md) fuxi_set_ci_dict_value(cpd, @"X-Apple-I-MD", md);
+                        if (mdm) fuxi_set_ci_dict_value(cpd, @"X-Apple-I-MD-M", mdm);
+                        if (rinfo) {
+                            id prevRinfo = fuxi_get_ci_dict_value(cpd, @"X-Apple-I-MD-RINFO");
+                            id rinfoVal = [prevRinfo isKindOfClass:NSNumber.class]
+                                ? @((unsigned long long)strtoull(rinfo.UTF8String, NULL, 10))
+                                : (id)rinfo;
+                            fuxi_set_ci_dict_value(cpd, @"X-Apple-I-MD-RINFO", rinfoVal);
+                        }
+                        if (devId) fuxi_set_ci_dict_value(cpd, @"X-Mme-Device-Id", devId);
+                        fuxi_set_ci_dict_value(cpd, @"X-Apple-I-MD-LU", mdLu);
+                        fuxi_set_ci_dict_value(cpd, @"X-Apple-I-SRL-NO", srlNo);
+                        fuxi_set_ci_dict_value(cpd, @"X-Apple-I-Client-Time", fuxi_iso_utc_now());
+                        if (fuxi_get_ci_dict_value(cpd, @"X-MMe-Client-Info") != nil) {
+                            fuxi_set_ci_dict_value(cpd, @"X-MMe-Client-Info", clientInfo);
+                        }
+                        NSArray *cks = [cpd.allKeys sortedArrayUsingSelector:@selector(compare:)];
+                        cpdKeysStr = [cks componentsJoinedByString:@","];
+                        cpdPatched = 1;
+                    }
+                }
+                if (cpdPatched) {
+                    NSData *newBody = [NSPropertyListSerialization dataWithPropertyList:root
+                                                                                 format:fmt
+                                                                                options:0
+                                                                                  error:nil];
+                    if (newBody.length > 0) {
+                        mreq.HTTPBody = newBody;
+                        for (NSString *k in (mreq.allHTTPHeaderFields ?: @{}).allKeys) {
+                            if ([k.lowercaseString isEqualToString:@"content-length"]) {
+                                [mreq setValue:[NSString stringWithFormat:@"%lu", (unsigned long)newBody.length]
+                                    forHTTPHeaderField:k];
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    NSDictionary *hdrs = mreq.allHTTPHeaderFields ?: @{};
     NSString *sig = hdrs[@"X-Apple-ActionSignature"];
-    os_log_error(gLog, "FuxiAppleID: WireReq(native-abs) method=%{public}@ bodyLen=%lu sigLen=%lu url=%{public}@ hdrs=%{public}@",
-           req.HTTPMethod ?: @"GET", (unsigned long)req.HTTPBody.length, (unsigned long)sig.length,
-           urlStr, [ks componentsJoinedByString:@","]);
-    return req;
+    os_log_error(gLog, "FuxiAppleID: WireReq(%s) method=%{public}@ bodyLen=%lu cpd=%d mdLen=%lu mdmLen=%lu rinfo=%{public}@ dev=%{public}@ sigLen=%lu ci=%{public}@ url=%{public}@ cpdKeys=%{public}@",
+           isGsa ? "gsa" : "setup",
+           mreq.HTTPMethod ?: @"GET",
+           (unsigned long)mreq.HTTPBody.length,
+           cpdPatched,
+           (unsigned long)[hdrs[@"X-Apple-I-MD"] length],
+           (unsigned long)[hdrs[@"X-Apple-I-MD-M"] length],
+           hdrs[@"X-Apple-I-MD-RINFO"] ?: @"",
+           hdrs[@"X-Mme-Device-Id"] ?: @"",
+           (unsigned long)sig.length,
+           hdrs[@"X-MMe-Client-Info"] ?: @"",
+           urlStr,
+           cpdKeysStr);
+    return mreq;
 }
 
 static NSURLSessionDataTask *fuxi_ns_data_task(id self, SEL _cmd, NSURLRequest *req) {
@@ -498,6 +651,17 @@ static NSURLSessionDataTask *fuxi_ns_data_task_comp(id self, SEL _cmd, NSURLRequ
     return ((NSURLSessionDataTask *(*)(id, SEL, NSURLRequest *, void (^)(NSData *, NSURLResponse *, NSError *)))gOrigNsDataTaskComp)(self, _cmd, patched, completion);
 }
 
+static NSURLSessionDataTask *fuxi_ns_local_data_task(id self, SEL _cmd, NSURLRequest *req) {
+    NSURLRequest *patched = fuxi_apply_wire_headers(req);
+    return ((NSURLSessionDataTask *(*)(id, SEL, NSURLRequest *))gOrigNsLocalDataTask)(self, _cmd, patched);
+}
+
+static NSURLSessionDataTask *fuxi_ns_local_data_task_comp(id self, SEL _cmd, NSURLRequest *req,
+                                                          void (^completion)(NSData *, NSURLResponse *, NSError *)) {
+    NSURLRequest *patched = fuxi_apply_wire_headers(req);
+    return ((NSURLSessionDataTask *(*)(id, SEL, NSURLRequest *, void (^)(NSData *, NSURLResponse *, NSError *)))gOrigNsLocalDataTaskComp)(self, _cmd, patched, completion);
+}
+
 static void fuxi_aa_dev_prov_add(id self, SEL _cmd, NSMutableURLRequest *req, BOOL sendEmpty) {
     (void)self;
     (void)_cmd;
@@ -508,7 +672,7 @@ static void fuxi_aa_dev_prov_add(id self, SEL _cmd, NSMutableURLRequest *req, BO
         if (ani[@"X-Apple-I-MD-M"]) [req setValue:ani[@"X-Apple-I-MD-M"] forHTTPHeaderField:@"X-Apple-I-MD-M"];
         if (ani[@"X-Apple-I-MD-RINFO"]) [req setValue:ani[@"X-Apple-I-MD-RINFO"] forHTTPHeaderField:@"X-Apple-I-MD-RINFO"];
         if (ani[@"X-Mme-Device-Id"]) [req setValue:ani[@"X-Mme-Device-Id"] forHTTPHeaderField:@"X-Mme-Device-Id"];
-        [req setValue:@"53B61E30966EFBBD6F15539294FF5FA753B61E30966EFBBD6F15539294FF5FA7"
+        [req setValue:(ani[@"X-Apple-I-MD-LU"] ?: kFuxiMdLuFallback)
             forHTTPHeaderField:@"X-Apple-I-MD-LU"];
         os_log(gLog, "FuxiAppleID: AADeviceProvisioningSession injected Unicorn ADI");
         return;
@@ -682,21 +846,11 @@ static NSDictionary *fuxi_ak_sess_gen_req(id self, SEL _cmd, NSURLRequest *req, 
 static IMP gOrigAkUrlSessHdrs, gOrigAkUrlSessReqOrHdrs;
 static BOOL gHookedAkUrlSessHdrs, gHookedAkUrlSessReqOrHdrs;
 
-static void fuxi_patch_anisette_hdr_dict(NSMutableDictionary *m, NSDictionary *ani) {
-    if (!m) return;
-    for (NSString *k in [m.allKeys copy]) {
-        NSString *lk = k.lowercaseString;
-        if ([lk hasPrefix:@"x-apple-baa"] || [lk isEqualToString:@"x-apple-i-device-type"]) {
-            [m removeObjectForKey:k];
-        }
-    }
-    if (ani) {
-        if (ani[@"X-Apple-I-MD"]) m[@"X-Apple-I-MD"] = ani[@"X-Apple-I-MD"];
-        if (ani[@"X-Apple-I-MD-M"]) m[@"X-Apple-I-MD-M"] = ani[@"X-Apple-I-MD-M"];
-        if (ani[@"X-Apple-I-MD-RINFO"]) m[@"X-Apple-I-MD-RINFO"] = ani[@"X-Apple-I-MD-RINFO"];
-        if (ani[@"X-Mme-Device-Id"]) m[@"X-Mme-Device-Id"] = ani[@"X-Mme-Device-Id"];
-    }
-    m[@"X-Apple-I-MD-LU"] = @"53B61E30966EFBBD6F15539294FF5FA753B61E30966EFBBD6F15539294FF5FA7";
+static void fuxi_patch_anisette_hdr_dict(NSMutableDictionary *m, NSDictionary *ani, NSURL *url) {
+    NSString *host = url.host ?: @"";
+    NSString *urlStr = url.absoluteString ?: @"";
+    BOOL isGsa = [host hasSuffix:@"gsa.apple.com"] || [urlStr containsString:@"/grandslam/GsService2"];
+    fuxi_patch_gsa_header_dict(m, ani, isGsa);
 }
 
 static NSURLRequest *fuxi_patch_anisette_urlreq(NSURLRequest *req, NSDictionary *ani) {
@@ -704,7 +858,7 @@ static NSURLRequest *fuxi_patch_anisette_urlreq(NSURLRequest *req, NSDictionary 
     NSMutableURLRequest *mreq = [req isKindOfClass:NSMutableURLRequest.class]
         ? (NSMutableURLRequest *)req : [req mutableCopy];
     NSMutableDictionary *m = mreq.allHTTPHeaderFields ? [mreq.allHTTPHeaderFields mutableCopy] : [NSMutableDictionary dictionary];
-    fuxi_patch_anisette_hdr_dict(m, ani);
+    fuxi_patch_anisette_hdr_dict(m, ani, mreq.URL);
     mreq.allHTTPHeaderFields = m;
     return mreq;
 }
@@ -716,7 +870,7 @@ static void fuxi_ak_urlsess_hdrs(id self, SEL _cmd, NSURLSession *sess, NSURLSes
         NSMutableDictionary *m = hdrs ? [hdrs mutableCopy] : [NSMutableDictionary dictionary];
         NSString *baaErr = m[@"x-apple-baa-error"] ?: m[@"X-Apple-BAA-Error"] ?: @"";
         NSDictionary *ani = fuxi_fetch_unicorn_anisette();
-        fuxi_patch_anisette_hdr_dict(m, ani);
+        fuxi_patch_anisette_hdr_dict(m, ani, url);
         NSArray *ks = [m.allKeys sortedArrayUsingSelector:@selector(compare:)];
         NSString *md = m[@"X-Apple-I-MD"];
         NSString *mdm = m[@"X-Apple-I-MD-M"];
@@ -740,14 +894,14 @@ static void fuxi_ak_urlsess_req_or_hdrs(id self, SEL _cmd, NSURLSession *sess, N
             NSDictionary *ani = fuxi_fetch_unicorn_anisette();
             if ([arg1 isKindOfClass:NSDictionary.class]) {
                 NSMutableDictionary *m = [(NSDictionary *)arg1 mutableCopy];
-                fuxi_patch_anisette_hdr_dict(m, ani);
+                fuxi_patch_anisette_hdr_dict(m, ani, url);
                 out1 = m;
             } else if ([arg1 isKindOfClass:NSURLRequest.class]) {
                 out1 = fuxi_patch_anisette_urlreq((NSURLRequest *)arg1, ani);
             }
             if ([arg2 isKindOfClass:NSDictionary.class]) {
                 NSMutableDictionary *m = [(NSDictionary *)arg2 mutableCopy];
-                fuxi_patch_anisette_hdr_dict(m, ani);
+                fuxi_patch_anisette_hdr_dict(m, ani, url);
                 out2 = m;
             } else if ([arg2 isKindOfClass:NSURLRequest.class]) {
                 out2 = fuxi_patch_anisette_urlreq((NSURLRequest *)arg2, ani);
@@ -1258,9 +1412,15 @@ static void fuxi_install_hooks(void) {
         fuxi_swizzle(aaResp, "initWithHTTPResponse:data:bodyIsPlist:", (IMP)fuxi_aa_response_init, &gOrigAaResponseInit, &gHookedAaResponse, "-[AAResponse initWithHTTPResponse:data:bodyIsPlist:]");
         Class aaReq = objc_getClass("AARequest");
         fuxi_swizzle(aaReq, "urlRequest", (IMP)fuxi_aa_url_request, &gOrigAaUrlRequest, &gHookedAaUrlRequest, "-[AARequest urlRequest]");
+    }
+
+    if (gRoles & (kRoleAbsinthe | kRoleAnisette)) {
         Class nsSess = objc_getClass("NSURLSession");
         fuxi_swizzle(nsSess, "dataTaskWithRequest:", (IMP)fuxi_ns_data_task, &gOrigNsDataTask, &gHookedNsDataTask, "-[NSURLSession dataTaskWithRequest:]");
         fuxi_swizzle(nsSess, "dataTaskWithRequest:completionHandler:", (IMP)fuxi_ns_data_task_comp, &gOrigNsDataTaskComp, &gHookedNsDataTaskComp, "-[NSURLSession dataTaskWithRequest:completionHandler:]");
+        Class nsLocal = objc_getClass("__NSURLSessionLocal");
+        fuxi_swizzle(nsLocal, "dataTaskWithRequest:", (IMP)fuxi_ns_local_data_task, &gOrigNsLocalDataTask, &gHookedNsLocalDataTask, "-[__NSURLSessionLocal dataTaskWithRequest:]");
+        fuxi_swizzle(nsLocal, "dataTaskWithRequest:completionHandler:", (IMP)fuxi_ns_local_data_task_comp, &gOrigNsLocalDataTaskComp, &gHookedNsLocalDataTaskComp, "-[__NSURLSessionLocal dataTaskWithRequest:completionHandler:]");
     }
 
     if (gRoles & kRoleAnisette) {

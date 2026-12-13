@@ -135,7 +135,7 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: UniXNU/build/adreno-metal-bridge/ios27
-          key: m2v-bridge-ios27-${{ hashFiles('UniXNU/scripts/data/gpu-metal-vulkan-inputs.json', 'UniXNU/drivers/AdrenoMetal/bridge/*.rs', 'UniXNU/drivers/AdrenoMetal/bridge/patches/*.patch', 'UniXNU/drivers/AdrenoMetal/shaders/*.ll', 'UniXNU/scripts/build-adreno-metal-bridge.py') }}
+          key: m2v-bridge-ios27-${{ hashFiles('UniXNU/scripts/data/gpu-metal-vulkan-inputs.json', 'UniXNU/drivers/AdrenoMetal/bridge/*.rs', 'UniXNU/drivers/AdrenoMetal/bridge/patches/*.patch', 'UniXNU/drivers/AdrenoMetal/shaders/*.ll', 'UniXNU/scripts/build-adreno-metal-bridge.py', 'UniXNU-fuxi/patches/*.patch') }}
       - name: pin ath12k freebsd sources
         # Ath12kWifi tools/fetch-sources.py clones the branch named by source-lock.json "ref" and
         # then requires its head to equal the locked commit. releng/15.1 moves, so the check fails

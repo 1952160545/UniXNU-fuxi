@@ -1087,9 +1087,26 @@ def main():
     #    configure CA_DISPLAY_EDR_HEADROOM / CA_FP16_MIN_HEADROOM / CA_ALLOW_EDR_MIRRORING safely.
     frontend = unixnu / 'drivers/AdrenoMetal/NativeBridgeMetalFrontend.mm'
     plugin_mm = unixnu / 'drivers/AdrenoMetal/NativeAdrenoMetalPlugin.mm'
+    bridge_script = unixnu / 'scripts/build-adreno-metal-bridge.py'
+    m2v_align_patch = device / 'patches/metal2vulkan-4b-buffer-alignment.patch'
     restores = []
+    m2v_patched = False
     try:
         if args.target in ('ios', 'ios27'):
+            if not m2v_align_patch.is_file():
+                raise SystemExit(f'fuxi gpu addon: missing patch {m2v_align_patch}')
+            if bridge_script.is_file():
+                btext = bridge_script.read_text()
+                b_old = "    '0096-consumer-worker-start.patch',\n]]"
+                b_new = (
+                    "    '0096-consumer-worker-start.patch',\n"
+                    f"]] + [Path({str(m2v_align_patch)!r})]"
+                )
+                if b_old not in btext:
+                    raise SystemExit('fuxi gpu addon: build-adreno-metal-bridge.py PATCHES anchor not found')
+                restores.append((bridge_script, btext))
+                bridge_script.write_text(btext.replace(b_old, b_new, 1))
+                m2v_patched = True
             if frontend.is_file():
                 text = frontend.read_text()
                 updated = text
@@ -1145,11 +1162,25 @@ def main():
                 if old_fn_end in updated:
                     updated = updated.replace(old_fn_end, new_fn_end, 1)
                 # Map Apple-proprietary XR10 extended-range pixel formats (BGRA10_XR=552..BGR10_XR_sRGB=555)
-                # to MTLPixelFormatRGBA16Float (115) for non-compositor apps (e.g. Weather) on standalone
-                # textures and render pipelines to match the downgraded CAMetalLayer drawable format.
-                # Do NOT remap inside textureDescriptor() globally: metal2vulkan-runtime natively supports
-                # 4bpp BGR10_XR (554/555) and 2-plane 'b3a8' IOSurfaces, and rewriting 554/555 -> 115 (8bpp)
-                # breaks IOSurface stride/format matching in backboardd.
+                # to MTLPixelFormatRGBA16Float (115) ONLY for Weather processes on standalone textures and
+                # render pipelines to match the downgraded CAMetalLayer drawable format.
+                # Scoping strictly to Weather avoids unintended XR10 format rewrites in SpringBoard,
+                # Lock Screen Poster extensions (Liquid Glass), Maps, and backboardd IOSurfaces.
+                old_rs_helper = 'static bool isRenderServer() {return nativeIsRenderServer();}'
+                new_rs_helper = (
+                    'static bool isRenderServer() {return nativeIsRenderServer();}\n'
+                    'static bool fuxiNeedsXr10Remap() {\n'
+                    ' static const bool needed = []() {\n'
+                    '  const char *p = getprogname();\n'
+                    '  return p && (strstr(p, "Weather") != nullptr || strstr(p, "weather") != nullptr);\n'
+                    ' }();\n'
+                    ' return needed;\n'
+                    '}'
+                )
+                if old_rs_helper in updated:
+                    updated = updated.replace(old_rs_helper, new_rs_helper, 1)
+                else:
+                    raise SystemExit('fuxi gpu addon: NativeBridgeMetalFrontend isRenderServer anchor not found')
                 old_tex_new = (
                     '- (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)d {\n'
                     ' NmbTextureDescriptor descriptor;if(!textureDescriptor(d,&descriptor))return nil;'
@@ -1157,14 +1188,14 @@ def main():
                 new_tex_new = (
                     '- (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)d {\n'
                     ' NmbTextureDescriptor descriptor;if(!textureDescriptor(d,&descriptor))return nil;\n'
-                    ' if(!isRenderServer() && descriptor.format>=552 && descriptor.format<=555)descriptor.format=MTLPixelFormatRGBA16Float;'
+                    ' if(fuxiNeedsXr10Remap() && descriptor.format>=552 && descriptor.format<=555)descriptor.format=MTLPixelFormatRGBA16Float;'
                 )
                 if old_tex_new in updated:
                     updated = updated.replace(old_tex_new, new_tex_new, 1)
                 old_rp_col = '  p->colors[i]={(uint64_t)a.pixelFormat,(uint64_t)a.writeMask,'
                 new_rp_col = (
                     '  uint64_t fuxiPf=(uint64_t)a.pixelFormat;\n'
-                    '  if(!isRenderServer() && fuxiPf>=552 && fuxiPf<=555)fuxiPf=MTLPixelFormatRGBA16Float;\n'
+                    '  if(fuxiNeedsXr10Remap() && fuxiPf>=552 && fuxiPf<=555)fuxiPf=MTLPixelFormatRGBA16Float;\n'
                     '  p->colors[i]={fuxiPf,(uint64_t)a.writeMask,'
                 )
                 if old_rp_col in updated:
@@ -1285,103 +1316,6 @@ def main():
                     updated = updated.replace(old_nbwb, new_nbwb, 1)
                 else:
                     raise SystemExit('fuxi gpu addon: NativeBridgeMetalFrontend newBufferWithBytes anchor not found')
-                # Camera / CoreAnimation: Apple Metal permits 4-byte aligned buffer offsets, whereas Adreno/Vulkan
-                # metal2vulkan enforces 16-byte buffer offset alignment and refuses the entire command buffer with
-                # Refused(BufferOffsetAlignment { index, offset, alignment: 16 }). CoreAnimation in backboardd binds
-                # 112-byte uniform slices at 4-byte-aligned ring offsets (e.g. 60 + 112*N) when compositing live
-                # AVCaptureVideoPreviewLayer YUV IOSurfaces, dropping 60 Hz compositor frames and making Camera UI
-                # twitch. Stage unaligned Shared buffer bindings via nmb_encoder_set_bytes (16-byte-aligned upload
-                # arena, up to 4096 B) and restore buffer binding if a later set*BufferOffset returns to 16-byte align.
-                old_enc_iface = (
-                    '@interface NBEncoder : NBObject {\n'
-                    '@public\n'
-                    ' NmbEncoder *_handle;\n'
-                    ' std::vector<SingleSampleCopy> *_resolveCopies;\n'
-                    ' DrawStateNote *_drawNote;\n'
-                    '}\n'
-                )
-                new_enc_iface = (
-                    '@interface NBEncoder : NBObject {\n'
-                    '@public\n'
-                    ' NmbEncoder *_handle;\n'
-                    ' std::vector<SingleSampleCopy> *_resolveCopies;\n'
-                    ' DrawStateNote *_drawNote;\n'
-                    ' __unsafe_unretained id _fuxiBoundBuf[3][32];\n'
-                    ' bool _fuxiBoundViaBytes[3][32];\n'
-                    '}\n'
-                    '- (void)fuxiBytes:(const void *)bytes length:(NSUInteger)length index:(NSUInteger)index stage:(uint32_t)stage;\n'
-                )
-                old_enc_buf = (
-                    '- (void)buffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset index:(NSUInteger)index stage:(uint32_t)stage {\n'
-                    ' MetalTimeScope mtlScope;\n'
-                    ' if(buffer && ![(id)buffer isKindOfClass:[NBBuffer class]]){[_commandBuffer refuse:@"foreign buffer"];return;}\n'
-                    ' if(buffer)[_commandBuffer own:buffer];\n'
-                )
-                new_enc_buf = (
-                    '- (void)buffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset index:(NSUInteger)index stage:(uint32_t)stage {\n'
-                    ' MetalTimeScope mtlScope;\n'
-                    ' if(buffer && ![(id)buffer isKindOfClass:[NBBuffer class]]){[_commandBuffer refuse:@"foreign buffer"];return;}\n'
-                    ' if(buffer)[_commandBuffer own:buffer];\n'
-                    ' if(stage<3 && index<32){_fuxiBoundBuf[stage][index]=buffer;_fuxiBoundViaBytes[stage][index]=false;}\n'
-                    ' if(buffer && (offset&15u)!=0 && buffer.storageMode==MTLStorageModeShared) {\n'
-                    '  const void *fuxiPtr=buffer.contents;\n'
-                    '  const NSUInteger fuxiTotal=buffer.length;\n'
-                    '  if(fuxiPtr && offset<fuxiTotal) {\n'
-                    '   NSUInteger fuxiLen=fuxiTotal-offset;\n'
-                    '   if(fuxiLen>4096u)fuxiLen=4096u;\n'
-                    '   if(stage<3 && index<32)_fuxiBoundViaBytes[stage][index]=true;\n'
-                    '   [self fuxiBytes:(const uint8_t *)fuxiPtr+offset length:fuxiLen index:index stage:stage];\n'
-                    '   return;\n'
-                    '  }\n'
-                    ' }\n'
-                )
-                old_enc_bytes = (
-                    '- (void)bytes:(const void *)bytes length:(NSUInteger)length index:(NSUInteger)index stage:(uint32_t)stage {\n'
-                    ' MetalTimeScope mtlScope;\n'
-                )
-                new_enc_bytes = (
-                    '- (void)bytes:(const void *)bytes length:(NSUInteger)length index:(NSUInteger)index stage:(uint32_t)stage {\n'
-                    ' if(stage<3 && index<32){_fuxiBoundBuf[stage][index]=nil;_fuxiBoundViaBytes[stage][index]=false;}\n'
-                    ' [self fuxiBytes:bytes length:length index:index stage:stage];\n'
-                    '}\n'
-                    '- (void)fuxiBytes:(const void *)bytes length:(NSUInteger)length index:(NSUInteger)index stage:(uint32_t)stage {\n'
-                    ' MetalTimeScope mtlScope;\n'
-                )
-                old_enc_off = (
-                    '- (void)offset:(NSUInteger)offset index:(NSUInteger)index stage:(uint32_t)stage {\n'
-                    ' MetalTimeScope mtlScope;\n'
-                )
-                new_enc_off = (
-                    '- (void)offset:(NSUInteger)offset index:(NSUInteger)index stage:(uint32_t)stage {\n'
-                    ' if(stage<3 && index<32) {\n'
-                    '  id<MTLBuffer> fuxiBuf=_fuxiBoundBuf[stage][index];\n'
-                    '  if(fuxiBuf && (offset&15u)!=0 && fuxiBuf.storageMode==MTLStorageModeShared) {\n'
-                    '   const void *fuxiPtr=fuxiBuf.contents;\n'
-                    '   const NSUInteger fuxiTotal=fuxiBuf.length;\n'
-                    '   if(fuxiPtr && offset<fuxiTotal) {\n'
-                    '    NSUInteger fuxiLen=fuxiTotal-offset;\n'
-                    '    if(fuxiLen>4096u)fuxiLen=4096u;\n'
-                    '    _fuxiBoundViaBytes[stage][index]=true;\n'
-                    '    [self fuxiBytes:(const uint8_t *)fuxiPtr+offset length:fuxiLen index:index stage:stage];\n'
-                    '    return;\n'
-                    '   }\n'
-                    '  } else if(fuxiBuf && (offset&15u)==0 && _fuxiBoundViaBytes[stage][index]) {\n'
-                    '   [self buffer:fuxiBuf offset:offset index:index stage:stage];\n'
-                    '   return;\n'
-                    '  }\n'
-                    ' }\n'
-                    ' MetalTimeScope mtlScope;\n'
-                )
-                for label, old_s, new_s in [
-                    ('NBEncoder interface', old_enc_iface, new_enc_iface),
-                    ('NBEncoder buffer:offset:', old_enc_buf, new_enc_buf),
-                    ('NBEncoder bytes:length:', old_enc_bytes, new_enc_bytes),
-                    ('NBEncoder offset:index:', old_enc_off, new_enc_off),
-                ]:
-                    if old_s in updated:
-                        updated = updated.replace(old_s, new_s, 1)
-                    else:
-                        raise SystemExit(f'fuxi gpu addon: NativeBridgeMetalFrontend {label} anchor not found')
                 if updated != text:
                     restores.append((frontend, text))
                     frontend.write_text(updated)
@@ -1409,6 +1343,13 @@ def main():
     finally:
         for path, original in restores:
             path.write_text(original)
+        if m2v_patched:
+            m2v_cache = unixnu / '.cache/gpu-reference/metal2vulkan'
+            if (m2v_cache / '.git').exists():
+                subprocess.run(
+                    ['git', '-C', str(m2v_cache), 'checkout', '--', 'crates/metal2vulkan/src/memory/plan.rs'],
+                    check=False,
+                )
     wifi_report = None
     wifi_cache_report = None
     audio_report = None

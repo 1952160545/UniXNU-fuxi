@@ -1849,26 +1849,28 @@ static void fuxi_disable_smart_style_rendering(void) {
         Class __unsafe_unretained *classes = objc_copyClassList(&classCount);
         for (unsigned i = 0; classes && i < classCount; i++) {
             const char *name = class_getName(classes[i]);
-            if (!name || !(strncmp(name, "FigCapture", 10) == 0 || strncmp(name, "BW", 2) == 0 ||
-                           strncmp(name, "CMCapture", 9) == 0)) {
+            if (!name || !(strncmp(name, "FigCapture", 10) == 0 || strncmp(name, "FigVideoCapture", 15) == 0 ||
+                           strncmp(name, "BW", 2) == 0 || strncmp(name, "CMCapture", 9) == 0)) {
                 continue;
             }
             unsigned n = fuxi_hook_bool_property(classes[i], "smartStyleRenderingEnabled",
                                                  "setSmartStyleRenderingEnabled:");
             n += fuxi_hook_bool_property(classes[i], "smartStyleReversibilityEnabled",
                                          "setSmartStyleReversibilityEnabled:");
-            /* Also disable monocular video depth preview (FigCapturePreviewSinkPipeline 0x1b0a04148
-             * / 0x1b0a041cc / 0x1b0a045fc): without OTA AppleDepth MLModel CMM-OS26,
-             * BWVideoDepthInferenceConfiguration.m:603 leaves outputDimensions 0x0 and
-             * BWVideoDepthNode crashes cameracaptured in BWPixelBufferPool ("no format provided")
-             * when switching to the Front camera. */
-            n += fuxi_hook_bool_property(classes[i], "previewDepthDataDeliveryEnabled",
-                                         "setPreviewDepthDataDeliveryEnabled:");
-            n += fuxi_hook_bool_property(classes[i], "portraitPreviewForegroundBlurEnabled",
-                                         "setPortraitPreviewForegroundBlurEnabled:");
+            /* Also disable monocular video depth preview (FigCapturePreviewSinkPipeline 0x1b0a040dc):
+             * without OTA AppleDepth MLModel CMM-OS26, BWVideoDepthInferenceConfiguration leaves
+             * outputDimensions 0x0 and BWVideoDepthNode crashes cameracaptured in BWPixelBufferPool
+             * ("no format provided") when switching to the Front camera. V57AP CMCapture populates
+             * FigCapturePreviewSinkPipelineConfiguration ivars from these verified selectors on
+             * FigCaptureVideoPreviewSinkConfiguration / FigCaptureSourceConfiguration /
+             * FigVideoCaptureConnectionConfiguration. */
+            n += fuxi_hook_bool_property(classes[i], "depthDataDeliveryEnabled",
+                                         "setDepthDataDeliveryEnabled:");
+            n += fuxi_hook_bool_property(classes[i], "portraitAutoSuggestEnabled",
+                                         "setPortraitAutoSuggestEnabled:");
             if (n) {
                 hooked += n;
-                if (touched++ < 12) fuxi_cam_log("smart-style/depth off: %s (%u methods)", name, n);
+                if (touched++ < 24) fuxi_cam_log("smart-style/depth off: %s (%u methods)", name, n);
             }
         }
         free(classes);
