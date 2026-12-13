@@ -450,6 +450,7 @@ static NSDictionary *fuxi_stream_supported_properties(void) {
         @"WhiteBalanceGain": fuxi_prop_desc(@"Collection", @"ReadOnly"),
         @"SupportedColorSpaces": fuxi_prop_desc(@"Collection", @"ReadOnly"),
         @"VideoOutputsColorInfo": fuxi_prop_desc(@"Collection", @"ReadOnly"),
+        @"GeometricDistortionCorrectedRects": fuxi_prop_desc(@"Collection", @"ReadOnly"),
         @"StyleEngineConfigurations": fuxi_prop_desc(@"Collection", @"ReadWrite"),
         @"SensorRawOutputBufferPoolRequirements": fuxi_prop_desc(@"Collection", @"ReadOnly"),
         @"ActiveNondisruptiveSwitchingFormatsSensorRawOutputBufferPoolRequirements": fuxi_prop_desc(@"Collection", @"ReadOnly"),
@@ -467,6 +468,10 @@ static NSDictionary *fuxi_stream_supported_properties(void) {
         @"ExposureMode": fuxi_prop_desc(@"Number", @"ReadWrite"),
         @"FocusMode": fuxi_prop_desc(@"Number", @"ReadWrite"),
         @"WhiteBalanceMode": fuxi_prop_desc(@"Number", @"ReadWrite"),
+        @"AEStability": fuxi_prop_desc(@"Number", @"ReadWrite"),
+        @"AEConvergenceSpeed": fuxi_prop_desc(@"Number", @"ReadWrite"),
+        @"ExposureBias": fuxi_prop_desc(@"Number", @"ReadWrite"),
+        @"HistogramParams": fuxi_prop_desc(@"Collection", @"ReadWrite"),
         @"VideoStabilizationStrength": fuxi_prop_desc(@"Number", @"ReadWrite"),
         @"FrameMetadataEnabled": fuxi_prop_desc(@"Boolean", @"ReadWrite"),
         @"CameraChannelIndex": fuxi_prop_desc(@"Number", @"ReadOnly"),
@@ -486,12 +491,17 @@ static NSMutableDictionary *fuxi_make_frame_metadata(bool isFront, int32_t fmtId
     size_t idx = (fmtIdx >= 0 && (size_t)fmtIdx < count) ? (size_t)fmtIdx : 0u;
     const FuxiStreamFormatSpec *spec = &table[idx];
     int64_t tsNs = (pts.timescale > 0) ? (int64_t)(((__int128)pts.value * 1000000000LL) / pts.timescale) : 0;
+    static const uint8_t kEmptyIspMotion[8] = { 0 }; /* version=0, sampleCount=0 (verified sub_1b054e454) */
+    NSDictionary *unitRect = @{ @"X": @0.0, @"Y": @0.0, @"Width": @1.0, @"Height": @1.0 };
     return [NSMutableDictionary dictionaryWithDictionary:@{
         @"PortType": isFront ? @"PortTypeFrontSuperWide" : @"PortTypeBack",
         @"SensorID": isFront ? @0x0914 : @0x0904,
         @"RawSensorWidth": @(spec->sensorW),
         @"RawSensorHeight": @(spec->sensorH),
-        @"FinalCropRect": [NSMutableDictionary dictionaryWithDictionary:@{ @"X": @0.0, @"Y": @0.0, @"Width": @1.0, @"Height": @1.0 }],
+        @"QuadraBinningFactor": @1,
+        @"FinalCropRect": [NSMutableDictionary dictionaryWithDictionary:unitRect],
+        @"TotalSensorCropRect": [NSMutableDictionary dictionaryWithDictionary:unitRect],
+        @"ValidBufferRect": [NSMutableDictionary dictionaryWithDictionary:unitRect],
         @"ExposureTime": @(1.0 / 30.0),
         @"CurrentFrameRate": @(maxFps > 0.0 ? maxFps : 30.0),
         @"Gain": @1.0,
@@ -501,6 +511,8 @@ static NSMutableDictionary *fuxi_make_frame_metadata(bool isFront, int32_t fmtId
         @"Timestamp": @(tsNs),
         @"FrameCount": @(frameNum),
         @"FocusPosition": @128,
+        @"CurrentFocusPosition": @128,
+        @"ISPMotionData": [NSData dataWithBytes:kEmptyIspMotion length:sizeof(kEmptyIspMotion)],
         @"AEStable": @YES,
         @"AFStable": @YES,
         @"AWBStable": @YES,
@@ -728,6 +740,7 @@ static CVPixelBufferRef fuxi_create_filled_pixel_buffer(FuxiStreamStorage *st,
 }
 
 static void fuxi_deliver_frame(FuxiStreamStorage *st, bool stillOnly) {
+    @autoreleasepool {
     NSDictionary *enabled = nil;
     NSDictionary *configs = nil;
     NSDictionary *handlers = nil;
@@ -764,9 +777,9 @@ static void fuxi_deliver_frame(FuxiStreamStorage *st, bool stillOnly) {
                     continue;
                 }
             }
-            if (!stillOnly && enabled && enabled[outID]) {
+            if (!stillOnly && enabled && enabled.count > 0) {
                 id enObj = enabled[outID];
-                if ([enObj respondsToSelector:@selector(boolValue)] && ![enObj boolValue]) continue;
+                if (!enObj || ([enObj respondsToSelector:@selector(boolValue)] && ![enObj boolValue])) continue;
             }
 
             NSDictionary *outHandlers = handlers[outID];
@@ -868,6 +881,7 @@ static void fuxi_deliver_frame(FuxiStreamStorage *st, bool stillOnly) {
         }
         CFRelease(stillQ);
     }
+    } /* @autoreleasepool */
 }
 
 static void fuxi_stream_stop_timer_locked(FuxiStreamStorage *st) {
@@ -983,7 +997,12 @@ static OSStatus fuxi_stream_copy_property(FuxiBaseObjectRef obj, CFStringRef key
             colorMap[outID] = fuxi_color_info_for_output(st, outID);
         }
         val = CFBridgingRetain([colorMap copy]);
-    } else if ([k isEqualToString:@"StyleEngineConfigurations"]) {
+    } else if ([k isEqualToString:@"GeometricDistortionCorrectedRects"]) {
+        /* Required by FigCaptureSourceBackingsProvider.m:5636 (0x1b07b6e50) when resolving
+         * FrontSuperWide formats; empty dict succeeds (err=0) without inventing crop rects. */
+        val = CFBridgingRetain(@{});
+    } else if ([k isEqualToString:@"StyleEngineConfigurations"] ||
+               [k isEqualToString:@"HistogramParams"]) {
         if (st->extraProps && CFDictionaryContainsKey((CFDictionaryRef)st->extraProps, key)) {
             CFTypeRef found = CFDictionaryGetValue((CFDictionaryRef)st->extraProps, key);
             val = found ? CFRetain(found) : CFBridgingRetain(@{});
@@ -1048,7 +1067,10 @@ static OSStatus fuxi_stream_copy_property(FuxiBaseObjectRef obj, CFStringRef key
             val = CFBridgingRetain(@1.0);
         }
     } else if ([k isEqualToString:@"ColorSpace"] ||
-               [k isEqualToString:@"VideoStabilizationStrength"]) {
+               [k isEqualToString:@"VideoStabilizationStrength"] ||
+               [k isEqualToString:@"AEStability"] ||
+               [k isEqualToString:@"AEConvergenceSpeed"] ||
+               [k isEqualToString:@"ExposureBias"]) {
         if (st->extraProps && CFDictionaryContainsKey((CFDictionaryRef)st->extraProps, key)) {
             CFTypeRef found = CFDictionaryGetValue((CFDictionaryRef)st->extraProps, key);
             val = found ? CFRetain(found) : CFBridgingRetain(@0);
@@ -1354,6 +1376,10 @@ static OSStatus fuxi_stream_set_property(FuxiBaseObjectRef obj, CFStringRef key,
                [k isEqualToString:@"ExposureMode"] ||
                [k isEqualToString:@"FocusMode"] ||
                [k isEqualToString:@"WhiteBalanceMode"] ||
+               [k isEqualToString:@"AEStability"] ||
+               [k isEqualToString:@"AEConvergenceSpeed"] ||
+               [k isEqualToString:@"ExposureBias"] ||
+               [k isEqualToString:@"HistogramParams"] ||
                [k isEqualToString:@"VideoStabilizationStrength"] ||
                [k isEqualToString:@"FrameMetadataEnabled"]) {
         if (!st->extraProps) {
@@ -1585,6 +1611,7 @@ static NSDictionary *fuxi_device_supported_properties(void) {
         @"LocalizedName": fuxi_prop_desc(@"String", @"ReadOnly"),
         @"NonLocalizedName": fuxi_prop_desc(@"String", @"ReadOnly"),
         @"SupportedISPProcessionSessionTypes": fuxi_prop_desc(@"Collection", @"ReadOnly"),
+        @"MemoryPoolID": fuxi_prop_desc(@"Number", @"ReadWrite"),
         @"ClientPriority": fuxi_prop_desc(@"Number", @"ReadWrite"),
     };
 }
@@ -1642,6 +1669,13 @@ static OSStatus fuxi_device_copy_property(FuxiBaseObjectRef obj, CFStringRef key
         val = CFBridgingRetain(@[]);
     } else if ([k isEqualToString:@"ClientPriority"]) {
         val = CFBridgingRetain(@(st->clientPriority));
+    } else if ([k isEqualToString:@"MemoryPoolID"]) {
+        if (st->extraProps && CFDictionaryContainsKey((CFDictionaryRef)st->extraProps, key)) {
+            CFTypeRef found = CFDictionaryGetValue((CFDictionaryRef)st->extraProps, key);
+            val = found ? CFRetain(found) : CFBridgingRetain(@0);
+        } else {
+            val = CFBridgingRetain(@0);
+        }
     } else if (st->extraProps && CFDictionaryContainsKey((CFDictionaryRef)st->extraProps, key)) {
         CFTypeRef found = CFDictionaryGetValue((CFDictionaryRef)st->extraProps, key);
         val = found ? CFRetain(found) : NULL;
