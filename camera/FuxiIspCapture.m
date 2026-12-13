@@ -998,9 +998,42 @@ static OSStatus fuxi_stream_copy_property(FuxiBaseObjectRef obj, CFStringRef key
         }
         val = CFBridgingRetain([colorMap copy]);
     } else if ([k isEqualToString:@"GeometricDistortionCorrectedRects"]) {
-        /* Required by FigCaptureSourceBackingsProvider.m:5636 (0x1b07b6e50) when resolving
-         * FrontSuperWide formats; empty dict succeeds (err=0) without inventing crop rects. */
-        val = CFBridgingRetain(@{});
+        /* Verified from CMCapture!csu_createResolvedStreamFormatsDict (0x1b07b5780..0x1b07b57a4,
+         * 0x1b07b70e0 -> 0x1b07b5980): FigCaptureSourceBackingsProvider requires rects[@"PrimaryScaler"]
+         * (non-nil CGRect dictionary representation parsed via FigCFDictionaryGetCGRectIfPresent at
+         * 0x1b05aee5c / 0x1b0967ab0, where height / nativeHeight <= 1.0). Returning @{} caused
+         * Fig assert "gdcRectForPrimaryScaler" -> [resolvedStreamFormats removeAllObjects], leaving
+         * FrontSuperWide with 0 formats and crashing Camera.app in AVCaptureMultiCamSession. */
+        const FuxiStreamFormatSpec *table = st->isFront ? kFuxiFrontFormats : kFuxiBackFormats;
+        const size_t count = st->isFront ? (sizeof(kFuxiFrontFormats) / sizeof(kFuxiFrontFormats[0]))
+                                         : (sizeof(kFuxiBackFormats) / sizeof(kFuxiBackFormats[0]));
+        size_t idx = (st->formatIndex >= 0 && (size_t)st->formatIndex < count) ? (size_t)st->formatIndex : 0u;
+        int32_t outW = (table[idx].fesW > 0) ? table[idx].fesW : table[idx].sensorW;
+        int32_t outH = (table[idx].fesH > 0) ? table[idx].fesH : table[idx].sensorH;
+        if (st->outputConfigs && [(__bridge id)st->outputConfigs isKindOfClass:NSDictionary.class]) {
+            id psRaw = ((__bridge NSDictionary *)st->outputConfigs)[@"PrimaryScaler"];
+            if ([psRaw isKindOfClass:NSDictionary.class]) {
+                NSDictionary *ps = (NSDictionary *)psRaw;
+                int32_t cfgW = [ps[@"Width"] respondsToSelector:@selector(intValue)] ? [ps[@"Width"] intValue] : 0;
+                int32_t cfgH = [ps[@"Height"] respondsToSelector:@selector(intValue)] ? [ps[@"Height"] intValue] : 0;
+                if (cfgW > 0 && cfgH > 0) {
+                    outW = cfgW;
+                    outH = cfgH;
+                }
+            }
+        }
+        NSDictionary *rect = @{
+            @"X": @0.0,
+            @"Y": @0.0,
+            @"Width": @((double)outW),
+            @"Height": @((double)outH),
+        };
+        val = CFBridgingRetain(@{
+            @"PrimaryScaler": rect,
+            @"SecondaryScaler": rect,
+            @"StillImage": rect,
+            @"IntermediateTap": rect,
+        });
     } else if ([k isEqualToString:@"StyleEngineConfigurations"] ||
                [k isEqualToString:@"HistogramParams"]) {
         if (st->extraProps && CFDictionaryContainsKey((CFDictionaryRef)st->extraProps, key)) {

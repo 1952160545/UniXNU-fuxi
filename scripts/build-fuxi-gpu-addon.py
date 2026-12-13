@@ -158,6 +158,20 @@ def adapt_fuxi_plugin(source):
         raise SystemExit('Cannot locate the AdrenoMetal render-server initialization')
     source = source.replace(entry, service_selection + '\n' + entry, 1)
 
+    # Disable in-process background shader priming inside backboardd by default (opt-in via gpu-prime=1):
+    # on iOS 27 (V57AP), native-metal-prime compiles giant unused OS .metallib shaders inside backboardd
+    # until Mesa Turnip ir3_spill exhausts backboardd's allocator (~15 min uptime) and dereferences NULL
+    # (SIGSEGV at libvulkan_freedreno+0x24f9cc/d4 -> backboardd respawn -> lockscreen respring).
+    # On-demand shader compilation and persistent disk caching remain active.
+    prime_guard = '        if (!bootArgSet("gpu-prime=0")) pthread_create(&primer, &attributes, [](void *) -> void * {'
+    if source.count(prime_guard) != 1:
+        raise SystemExit('Cannot locate native-metal-prime guard in NativeAdrenoMetalPlugin.mm')
+    source = source.replace(
+        prime_guard,
+        '        if (bootArgSet("gpu-prime=1")) pthread_create(&primer, &attributes, [](void *) -> void * {',
+        1,
+    )
+
     # Capture the error from the actual attempt. A skipped directory or an
     # Objective-C exception does not set the bridge's thread-local error.
     order = '        static const unsigned order[] = {6, 5, 4, 0, 1, 2, 3};'

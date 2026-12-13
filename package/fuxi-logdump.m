@@ -39,6 +39,8 @@ static const char *const kDefaultProcesses[] = {
     "hapticd", "mediaplaybackd", "AudioConverterService", "voicememod",
     "cameracaptured", "Camera", "Files", "Weather", "backboardd",
     "Setup", "budd", "mobileactivationd", "purplebuddy",
+    "akd", "Preferences", "accountsd", "appleaccountd",
+    "amsaccountsd", "adid", "absd", "fuxi-fpengine", "fairplayd.H2",
 };
 static char gProcesses[64][48];
 static unsigned gProcessCount;
@@ -135,6 +137,9 @@ static bool urgent(const char *text)
         "fuxi-camera-hal", "ISPCapture", "ISP.mediacapture", "BWFigCapture", "FigCapture",
         "[fuxi-metal-refuse]", "native-metal:", "protection",
         "Activation", "activation", "Buddy", "buddy", "Setup", "Passcode", "passcode", "Biometric", "Pearl", "Keybag",
+        "FuxiAppleID", "AARequest", "AAResponse", "AAAbsintheSigner", "AKURLSessHdrs", "AKSessionHeaders",
+        "AKAnisette", "WireReq", "fpengine", "anisette", "AuthKit", "AppleAccount", "GrandSlam",
+        "AKAuthentication", "authkit", "fairplay",
     };
     for (unsigned i = 0; i < sizeof words / sizeof words[0]; ++i) if (strstr(text, words[i])) return true;
     return false;
@@ -198,7 +203,7 @@ int main(void)
                 if (windowLines < 60u) {
                     ++windowLines;
                     ++printed;
-                    printf("FXLOG %9.3f %s[%d] %.240s\n", at, name, entry->pid, text);
+                    printf("FXLOG %9.3f %s[%d] %.420s\n", at, name, entry->pid, text);
                 } else ++dropped;
             }
             free(text);

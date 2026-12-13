@@ -6,6 +6,7 @@
 #import <Security/Security.h>
 #include <arpa/inet.h>
 #include <dlfcn.h>
+#include <errno.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -302,7 +303,7 @@ static NSURLRequest *fuxi_aa_url_request(id self, SEL _cmd) {
                 bodyKeys = [ks componentsJoinedByString:@","];
             }
         }
-        os_log(gLog, "FuxiAppleID: AARequest(native) method=%{public}@ bodyLen=%lu bodyKeys=%{public}@ url=%{public}@ hdrs=%{public}@",
+        os_log_error(gLog, "FuxiAppleID: AARequest(native) method=%{public}@ bodyLen=%lu bodyKeys=%{public}@ url=%{public}@ hdrs=%{public}@",
                mreq.HTTPMethod ?: @"GET", (unsigned long)mreq.HTTPBody.length, bodyKeys,
                urlStr, [hdrKeys componentsJoinedByString:@","]);
         return mreq;
@@ -358,6 +359,7 @@ static NSData *fuxi_relay_absinthe_sign(NSData *payload) {
         return nil;
     }
     if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
+        os_log_error(gLog, "FuxiAppleID: AAAbsintheSigner relay connect %s:%u failed errno=%d", host, (unsigned)port, errno);
         close(fd);
         return nil;
     }
@@ -376,7 +378,18 @@ static NSData *fuxi_relay_absinthe_sign(NSData *payload) {
     close(fd);
     NSData *sep = [@"\r\n\r\n" dataUsingEncoding:NSUTF8StringEncoding];
     NSRange r = [resp rangeOfData:sep options:0 range:NSMakeRange(0, resp.length)];
-    if (r.location == NSNotFound) return nil;
+    if (r.location == NSNotFound) {
+        os_log_error(gLog, "FuxiAppleID: AAAbsintheSigner relay %s:%u malformed resp len=%lu",
+                     host, (unsigned)port, (unsigned long)resp.length);
+        return nil;
+    }
+    NSString *hdrStr = [[NSString alloc] initWithBytes:resp.bytes length:r.location encoding:NSUTF8StringEncoding] ?: @"";
+    if (![hdrStr hasPrefix:@"HTTP/1.1 200"] && ![hdrStr hasPrefix:@"HTTP/1.0 200"]) {
+        NSRange eol = [hdrStr rangeOfString:@"\r\n"];
+        NSString *statusLine = (eol.location != NSNotFound) ? [hdrStr substringToIndex:eol.location] : hdrStr;
+        os_log_error(gLog, "FuxiAppleID: AAAbsintheSigner relay %s:%u non-200 status=%{public}@", host, (unsigned)port, statusLine);
+        return nil;
+    }
     NSData *sig = [resp subdataWithRange:NSMakeRange(NSMaxRange(r), resp.length - NSMaxRange(r))];
     return sig.length > 0 ? sig : nil;
 }
@@ -387,8 +400,15 @@ static void fuxi_aa_signer_sig_for_data(id self, SEL _cmd, NSData *data, void (^
     NSData *copy = [data copy];
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         NSData *sig = fuxi_relay_absinthe_sign(copy);
-        os_log(gLog, "FuxiAppleID: AAAbsintheSigner RELAY signed %lu bytes -> sigLen=%lu",
-               (unsigned long)copy.length, (unsigned long)sig.length);
+        char inPreview[49] = {0};
+        const uint8_t *inBytes = (const uint8_t *)copy.bytes;
+        NSUInteger nPrev = copy.length < 24 ? copy.length : 24;
+        for (NSUInteger i = 0; i < nPrev; ++i) {
+            snprintf(inPreview + i * 2, 3, "%02x", inBytes[i]);
+        }
+        unsigned sigType = (sig.length > 0) ? ((const uint8_t *)sig.bytes)[0] : 0u;
+        os_log_error(gLog, "FuxiAppleID: AAAbsintheSigner RELAY signed %lu bytes (hex=%{public}s) -> sigLen=%lu type=0x%02x",
+               (unsigned long)copy.length, inPreview, (unsigned long)sig.length, sigType);
         if (completion) completion(sig, nil);
     });
 }
@@ -421,7 +441,7 @@ static id fuxi_aa_response_init(id self, SEL _cmd, NSHTTPURLResponse *httpResp, 
         }
         NSString *reason = httpResp.allHeaderFields[@"x-apple-reason-code"]
             ?: httpResp.allHeaderFields[@"X-Apple-Reason-Code"] ?: @"";
-        os_log(gLog, "FuxiAppleID: AAResponse status=%ld reason=%{public}@ url=%{public}@ len=%lu body=%{public}@",
+        os_log_error(gLog, "FuxiAppleID: AAResponse status=%ld reason=%{public}@ url=%{public}@ len=%lu body=%{public}@",
                code, reason, urlStr, (unsigned long)data.length, preview);
     }
     return r;
@@ -451,7 +471,7 @@ static NSURLRequest *fuxi_apply_wire_headers(NSURLRequest *req) {
     NSDictionary *hdrs = req.allHTTPHeaderFields ?: @{};
     NSArray *ks = [hdrs.allKeys sortedArrayUsingSelector:@selector(compare:)];
     NSString *sig = hdrs[@"X-Apple-ActionSignature"];
-    os_log(gLog, "FuxiAppleID: WireReq(native-abs) method=%{public}@ bodyLen=%lu sigLen=%lu url=%{public}@ hdrs=%{public}@",
+    os_log_error(gLog, "FuxiAppleID: WireReq(native-abs) method=%{public}@ bodyLen=%lu sigLen=%lu url=%{public}@ hdrs=%{public}@",
            req.HTTPMethod ?: @"GET", (unsigned long)req.HTTPBody.length, (unsigned long)sig.length,
            urlStr, [ks componentsJoinedByString:@","]);
     return req;
@@ -644,7 +664,7 @@ static void fuxi_ak_urlsess_hdrs(id self, SEL _cmd, NSURLSession *sess, NSURLSes
         NSArray *ks = [m.allKeys sortedArrayUsingSelector:@selector(compare:)];
         NSString *md = m[@"X-Apple-I-MD"];
         NSString *mdm = m[@"X-Apple-I-MD-M"];
-        os_log(gLog, "FuxiAppleID: AKURLSessHdrs(clean) ok=%d strippedBaaErr=%{public}@ mdLen=%lu mdmLen=%lu rinfo=%{public}@ url=%{public}@ keys=%{public}@",
+        os_log_error(gLog, "FuxiAppleID: AKURLSessHdrs(clean) ok=%d strippedBaaErr=%{public}@ mdLen=%lu mdmLen=%lu rinfo=%{public}@ url=%{public}@ keys=%{public}@",
                ok ? 1 : 0, baaErr, (unsigned long)md.length, (unsigned long)mdm.length,
                m[@"X-Apple-I-MD-RINFO"] ?: @"",
                url.absoluteString ?: @"", [ks componentsJoinedByString:@","]);
