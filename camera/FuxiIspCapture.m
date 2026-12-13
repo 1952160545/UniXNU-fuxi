@@ -1890,6 +1890,157 @@ static unsigned fuxi_hook_nil_obj_property(Class cls, const char *getterName, co
     return hooked;
 }
 
+static id fuxi_empty_array_getter(id self, SEL _cmd) {
+    (void)self; (void)_cmd;
+    return @[];
+}
+
+static unsigned fuxi_hook_empty_array_property(Class cls, const char *getterName, const char *setterName) {
+    unsigned hooked = 0;
+    Method getter = class_getInstanceMethod(cls, sel_registerName(getterName));
+    if (getter && class_getInstanceMethod(class_getSuperclass(cls), sel_registerName(getterName)) != getter) {
+        const char *types = method_getTypeEncoding(getter);
+        if (types && types[0] == '@' && method_getNumberOfArguments(getter) == 2) {
+            method_setImplementation(getter, (IMP)fuxi_empty_array_getter);
+            hooked++;
+        }
+    }
+    if (setterName) {
+        Method setter = class_getInstanceMethod(cls, sel_registerName(setterName));
+        if (setter && class_getInstanceMethod(class_getSuperclass(cls), sel_registerName(setterName)) != setter &&
+            method_getNumberOfArguments(setter) == 3) {
+            typedef void (*FuxiObjSetter)(id, SEL, id);
+            FuxiObjSetter original = (FuxiObjSetter)method_getImplementation(setter);
+            SEL setterSel = method_getName(setter);
+            IMP replacement = imp_implementationWithBlock(^(id obj, id value) {
+                (void)value;
+                original(obj, setterSel, @[]);
+            });
+            method_setImplementation(setter, replacement);
+            hooked++;
+        }
+    }
+    return hooked;
+}
+
+static unsigned fuxi_zero_uint_getter(id self, SEL _cmd) {
+    (void)self; (void)_cmd;
+    return 0u;
+}
+
+static unsigned fuxi_hook_clamp_int_property(Class cls, const char *getterName, const char *setterName, int maxVal) {
+    unsigned hooked = 0;
+    Method getter = class_getInstanceMethod(cls, sel_registerName(getterName));
+    if (getter && class_getInstanceMethod(class_getSuperclass(cls), sel_registerName(getterName)) != getter &&
+        method_getNumberOfArguments(getter) == 2) {
+        const char *types = method_getTypeEncoding(getter);
+        SEL getterSel = method_getName(getter);
+        if (types && (types[0] == 'i' || types[0] == 'I')) {
+            typedef int (*FuxiIntGetter)(id, SEL);
+            FuxiIntGetter original = (FuxiIntGetter)method_getImplementation(getter);
+            IMP replacement = imp_implementationWithBlock(^int(id obj) {
+                int v = original(obj, getterSel);
+                return (v > maxVal) ? maxVal : v;
+            });
+            method_setImplementation(getter, replacement);
+            hooked++;
+        } else if (types && (types[0] == 'q' || types[0] == 'Q')) {
+            typedef long (*FuxiLongGetter)(id, SEL);
+            FuxiLongGetter original = (FuxiLongGetter)method_getImplementation(getter);
+            IMP replacement = imp_implementationWithBlock(^long(id obj) {
+                long v = original(obj, getterSel);
+                return (v > (long)maxVal) ? (long)maxVal : v;
+            });
+            method_setImplementation(getter, replacement);
+            hooked++;
+        }
+    }
+    if (setterName) {
+        Method setter = class_getInstanceMethod(cls, sel_registerName(setterName));
+        if (setter && class_getInstanceMethod(class_getSuperclass(cls), sel_registerName(setterName)) != setter &&
+            method_getNumberOfArguments(setter) == 3) {
+            char argType[8] = {0};
+            method_getArgumentType(setter, 2, argType, sizeof(argType));
+            SEL setterSel = method_getName(setter);
+            if (argType[0] == 'i' || argType[0] == 'I') {
+                typedef void (*FuxiIntSetter)(id, SEL, int);
+                FuxiIntSetter original = (FuxiIntSetter)method_getImplementation(setter);
+                IMP replacement = imp_implementationWithBlock(^(id obj, int value) {
+                    original(obj, setterSel, (value > maxVal) ? maxVal : value);
+                });
+                method_setImplementation(setter, replacement);
+                hooked++;
+            } else if (argType[0] == 'q' || argType[0] == 'Q') {
+                typedef void (*FuxiLongSetter)(id, SEL, long);
+                FuxiLongSetter original = (FuxiLongSetter)method_getImplementation(setter);
+                IMP replacement = imp_implementationWithBlock(^(id obj, long value) {
+                    original(obj, setterSel, (value > (long)maxVal) ? (long)maxVal : value);
+                });
+                method_setImplementation(setter, replacement);
+                hooked++;
+            }
+        }
+    }
+    return hooked;
+}
+
+static void fuxi_sbp_node_prepare(id self, SEL _cmd) {
+    Class superCls = self ? class_getSuperclass(object_getClass(self)) : Nil;
+    IMP superImp = NULL;
+    while (superCls != Nil) {
+        Method m = class_getInstanceMethod(superCls, _cmd);
+        IMP cand = m ? method_getImplementation(m) : NULL;
+        if (cand && cand != (IMP)fuxi_sbp_node_prepare) {
+            superImp = cand;
+            break;
+        }
+        superCls = class_getSuperclass(superCls);
+    }
+    if (superImp) {
+        ((void (*)(id, SEL))superImp)(self, _cmd);
+    }
+}
+
+static void fuxi_sbp_node_render(id self, SEL _cmd, CMSampleBufferRef sampleBuffer, id input) {
+    (void)_cmd;
+    (void)input;
+    if (!self) return;
+    id output = ((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("output"));
+    if (output) {
+        ((void (*)(id, SEL, CMSampleBufferRef))objc_msgSend)(output, sel_registerName("emitSampleBuffer:"), sampleBuffer);
+    }
+}
+
+static void fuxi_noop_render(id self, SEL _cmd, CMSampleBufferRef sampleBuffer, id input) {
+    (void)self; (void)_cmd; (void)sampleBuffer; (void)input;
+}
+
+static void fuxi_register_software_hevc(void) {
+    void *codec = dlopen("/System/Library/VideoCodecs/VCPHEVC.videocodec", RTLD_NOW | RTLD_LOCAL);
+    void *vt = dlopen("/System/Library/Frameworks/VideoToolbox.framework/VideoToolbox", RTLD_NOW | RTLD_GLOBAL);
+    void *create = codec ? dlsym(codec, "HEVCVideoEncoder_CreateInstance") : NULL;
+    typedef int (*FuxiVtRegFn)(uint32_t, CFDictionaryRef, void *);
+    FuxiVtRegFn regFn = vt ? (FuxiVtRegFn)dlsym(vt, "VTRegisterVideoEncoderWithInfo") : NULL;
+    CFStringRef *idKey = vt ? (CFStringRef *)dlsym(vt, "kVTVideoEncoderList_EncoderID") : NULL;
+    CFStringRef *nameKey = vt ? (CFStringRef *)dlsym(vt, "kVTVideoEncoderList_EncoderName") : NULL;
+    CFStringRef *hwKey = vt ? (CFStringRef *)dlsym(vt, "kVTVideoEncoderList_IsHardwareAccelerated") : NULL;
+    if (!create || !regFn || !idKey || !nameKey || !hwKey || !*idKey || !*nameKey || !*hwKey) {
+        fuxi_cam_log("VCPHEVC software HEVC encoder unavailable (codec=%p vt=%p)", codec, vt);
+        return;
+    }
+    const void *keys[] = { *idKey, *nameKey, *hwKey };
+    const void *vals[] = { CFSTR("com.apple.videotoolbox.videoencoder.hevc.vcp"),
+                           CFSTR("HEVC (VCPHEVC, software)"), kCFBooleanFalse };
+    CFDictionaryRef info = CFDictionaryCreate(NULL, keys, vals, 3,
+                                              &kCFTypeDictionaryKeyCallBacks,
+                                              &kCFTypeDictionaryValueCallBacks);
+    if (info) {
+        int st = regFn(0x68766331u /* 'hvc1' */, info, create);
+        CFRelease(info);
+        fuxi_cam_log("registered VCPHEVC software HEVC encoder ('hvc1' status=%d)", st);
+    }
+}
+
 static void fuxi_clear_bool_ivar(id obj, const char *ivarName) {
     if (!obj || !ivarName) return;
     Ivar iv = class_getInstanceVariable(object_getClass(obj), ivarName);
@@ -1916,9 +2067,17 @@ static unsigned fuxi_hook_xpc_init_sanitize(Class cls) {
             fuxi_clear_bool_ivar(objRes, "_smartStyleRenderingEnabled");
             fuxi_clear_bool_ivar(objRes, "_smartStyleReversibilityEnabled");
             fuxi_clear_bool_ivar(objRes, "_embedsDepthDataInImage");
+            fuxi_clear_bool_ivar(objRes, "_portraitEffectsMatteDeliveryEnabled");
+            fuxi_clear_bool_ivar(objRes, "_embedsPortraitEffectsMatteInImage");
+            fuxi_clear_bool_ivar(objRes, "_embedsSemanticSegmentationMattesInImage");
+            fuxi_clear_bool_ivar(objRes, "_semanticSegmentationMatteDeliveryEnabled");
             SEL setDepthFmt = sel_registerName("setDepthDataFormat:");
             if ([objRes respondsToSelector:setDepthFmt]) {
                 ((void (*)(id, SEL, id))objc_msgSend)(objRes, setDepthFmt, nil);
+            }
+            SEL setMatteUrns = sel_registerName("setEnabledSemanticSegmentationMatteURNs:");
+            if ([objRes respondsToSelector:setMatteUrns]) {
+                ((void (*)(id, SEL, id))objc_msgSend)(objRes, setMatteUrns, @[]);
             }
         }
         return res;
@@ -1998,6 +2157,51 @@ static void fuxi_hook_m2m_and_graph_diag(void) {
         }
     }
 
+    /* Path B1 (Redwood-aligned): neutralize legacy GNR/HDR/SIS VideoProcessor Metal bundles
+     * so still photos pass straight through to BWPhotoEncoderNode without Apple H13/H17 Metal
+     * shaders, and neutralize ANE-dependent BWSmartFramingPerceptionSinkNode on Front switch. */
+    const char *passthroughNodes[] = { "BWGNRNode", "BWHDRNode", "BWSISNode" };
+    SEL prepSel = sel_registerName("prepareForCurrentConfigurationToBecomeLive");
+    SEL renderSel = sel_registerName("renderSampleBuffer:forInput:");
+    unsigned b1Hooked = 0;
+    for (size_t i = 0; i < sizeof(passthroughNodes) / sizeof(passthroughNodes[0]); ++i) {
+        Class nc = objc_getClass(passthroughNodes[i]);
+        if (!nc) continue;
+        Method mp = class_getInstanceMethod(nc, prepSel);
+        if (mp) { method_setImplementation(mp, (IMP)fuxi_sbp_node_prepare); b1Hooked++; }
+        Method mr = class_getInstanceMethod(nc, renderSel);
+        if (mr) { method_setImplementation(mr, (IMP)fuxi_sbp_node_render); b1Hooked++; }
+    }
+    Class smartFrame = objc_getClass("BWSmartFramingPerceptionSinkNode");
+    if (smartFrame) {
+        Method mp = class_getInstanceMethod(smartFrame, prepSel);
+        if (mp) { method_setImplementation(mp, (IMP)fuxi_sbp_node_prepare); b1Hooked++; }
+        Method mr = class_getInstanceMethod(smartFrame, renderSel);
+        if (mr) { method_setImplementation(mr, (IMP)fuxi_noop_render); b1Hooked++; }
+    }
+    Class matCfg = objc_getClass("BWMattingV2InferenceConfiguration");
+    if (matCfg) {
+        Method me = class_getInstanceMethod(matCfg, sel_registerName("enabledMattes"));
+        if (me) { method_setImplementation(me, (IMP)fuxi_zero_uint_getter); b1Hooked++; }
+    }
+    Class camParams = objc_getClass("FigCaptureCameraParameters");
+    if (camParams) {
+        SEL schemeSel = sel_registerName("stillImageNoiseReductionAndFusionSchemeForPortType:sensorIDString:");
+        Method ms = class_getInstanceMethod(camParams, schemeSel);
+        if (ms) {
+            typedef int (*FuxiSchemeFn)(id, SEL, id, id);
+            FuxiSchemeFn origScheme = (FuxiSchemeFn)method_getImplementation(ms);
+            IMP wrappedScheme = imp_implementationWithBlock(^int(id obj, id portType, id sensorID) {
+                int v = origScheme(obj, schemeSel, portType, sensorID);
+                return (v > 1) ? 1 : v;
+            });
+            method_setImplementation(ms, wrappedScheme);
+            b1Hooked++;
+        }
+    }
+    fuxi_cam_log("Path B1 still/matting/smart-framing hooks installed (%u methods)", b1Hooked);
+    fuxi_register_software_hevc();
+
     Class bwGraph = objc_getClass("BWGraph");
     if (bwGraph) {
         SEL commitSel = sel_registerName("commitConfigurationWithID:error:");
@@ -2054,21 +2258,73 @@ static void fuxi_disable_smart_style_rendering(void) {
                                          "setEmbedsDepthDataInImage:");
             n += fuxi_hook_nil_obj_property(classes[i], "depthDataFormat",
                                             "setDepthDataFormat:");
+            /* Disable semantic segmentation & portrait effects mattes: without OTA AppleDepth /
+             * ANE matting models, BWFunnelNode 'Matting Funnel' throws NSInternalInconsistencyException
+             * ("Passthrough outputs are supposed to have a non-nil format ... PersonSemanticsGlasses")
+             * on Front camera switch and crashes cameracaptured. */
+            n += fuxi_hook_empty_array_property(classes[i], "enabledSemanticSegmentationMatteURNs",
+                                                "setEnabledSemanticSegmentationMatteURNs:");
+            n += fuxi_hook_empty_array_property(classes[i], "supportedSemanticSegmentationMatteURNs",
+                                                "setSupportedSemanticSegmentationMatteURNs:");
+            n += fuxi_hook_bool_property(classes[i], "portraitEffectsMatteDeliveryEnabled",
+                                         "setPortraitEffectsMatteDeliveryEnabled:");
+            n += fuxi_hook_bool_property(classes[i], "embedsPortraitEffectsMatteInImage",
+                                         "setEmbedsPortraitEffectsMatteInImage:");
+            n += fuxi_hook_bool_property(classes[i], "embedsSemanticSegmentationMattesInImage",
+                                         "setEmbedsSemanticSegmentationMattesInImage:");
+            n += fuxi_hook_bool_property(classes[i], "semanticSegmentationMatteDeliveryEnabled",
+                                         "setSemanticSegmentationMatteDeliveryEnabled:");
+            n += fuxi_hook_bool_property(classes[i], "portraitEffectsMatteSupported",
+                                         "setPortraitEffectsMatteSupported:");
+            n += fuxi_hook_bool_property(classes[i], "semanticSegmentationMattesSupported",
+                                         "setSemanticSegmentationMattesSupported:");
+            n += fuxi_hook_bool_property(classes[i], "personSegmentationEnabled",
+                                         "setPersonSegmentationEnabled:");
+            n += fuxi_hook_bool_property(classes[i], "humanSegmentationEnabled",
+                                         "setHumanSegmentationEnabled:");
             /* Disable Live Photo (Iris) movie ring buffer (BWIrisStagingNode): without AppleAVE
              * hardware video encoding, BWIrisStagingNode times out after 2.0s in
              * waitUntilReadyToReceiveRequestsWithTimeout:, blocking StillImageCaptureNow and
              * leaving shutter button disabled (CaptureUnavailable) while burning ~150 MB RAM. */
             n += fuxi_hook_bool_property(classes[i], "irisMovieCaptureEnabled",
                                          "setIrisMovieCaptureEnabled:");
-            /* Disable SoftISP (BWSoftISPProcessorController / H13FastPostDemosaicProcShaders):
-             * SoftISP compiles Apple-GPU-only Metal shaders that fail (-73628) on Adreno Turnip,
-             * causing BWPhotonicEngineNodeResourceCoordinator.m:503 to fail setup and abort all
-             * still photo captures. Disabling softISPSupported routes stills via firmware YUV. */
+            /* Path B1 still capture: clamp stillImageNoiseReductionAndFusionScheme 5 -> 1 (GNR)
+             * and qualityPrioritization -> 1 (single-frame speed), and disable SoftISP / DeepFusion /
+             * LearnedFusion / LearnedNR / DigitalFlash so BWPhotonicEngineNodeResourceCoordinator
+             * does not fail (-16808) trying to compile Apple-GPU-only shaders or create hardware M2M. */
+            n += fuxi_hook_clamp_int_property(classes[i], "stillImageNoiseReductionAndFusionScheme",
+                                              "setStillImageNoiseReductionAndFusionScheme:", 1);
+            n += fuxi_hook_clamp_int_property(classes[i], "noiseReductionAndFusionScheme",
+                                              "setNoiseReductionAndFusionScheme:", 1);
+            if (strcmp(name, "FigCaptureStillImageSettings") == 0) {
+                n += fuxi_hook_clamp_int_property(classes[i], "qualityPrioritization",
+                                                  "setQualityPrioritization:", 1);
+            }
             n += fuxi_hook_bool_property(classes[i], "softISPSupported",
                                          "setSoftISPSupported:");
+            n += fuxi_hook_bool_property(classes[i], "deepFusionSupported",
+                                         "setDeepFusionSupported:");
+            n += fuxi_hook_bool_property(classes[i], "deepFusionEnabled",
+                                         "setDeepFusionEnabled:");
+            n += fuxi_hook_bool_property(classes[i], "learnedFusionSupported",
+                                         "setLearnedFusionSupported:");
+            n += fuxi_hook_bool_property(classes[i], "learnedFusionEnabled",
+                                         "setLearnedFusionEnabled:");
+            n += fuxi_hook_bool_property(classes[i], "learnedNRSupported",
+                                         "setLearnedNRSupported:");
+            n += fuxi_hook_bool_property(classes[i], "learnedNREnabled",
+                                         "setLearnedNREnabled:");
+            n += fuxi_hook_bool_property(classes[i], "digitalFlashSupported",
+                                         "setDigitalFlashSupported:");
+            n += fuxi_hook_bool_property(classes[i], "softwareFlashRenderingSupported",
+                                         "setSoftwareFlashRenderingSupported:");
+            n += fuxi_hook_bool_property(classes[i], "deferredProcessingSupported",
+                                         "setDeferredProcessingSupported:");
             if (strcmp(name, "FigCaptureSourceConfiguration") == 0 ||
                 strcmp(name, "FigCaptureVideoPreviewSinkConfiguration") == 0 ||
-                strcmp(name, "FigCaptureIrisSinkConfiguration") == 0) {
+                strcmp(name, "FigCaptureIrisSinkConfiguration") == 0 ||
+                strcmp(name, "FigCaptureStillImageSinkConfiguration") == 0 ||
+                strcmp(name, "FigCaptureStillImageSettings") == 0) {
                 n += fuxi_hook_xpc_init_sanitize(classes[i]);
             }
             if (n) {
@@ -2121,7 +2377,7 @@ OSStatus ISPCaptureDeviceCreate(CFAllocatorRef allocator, CFDictionaryRef option
         CFRelease(back);
 
         *deviceOut = dev;
-        fuxi_cam_log("ISPCaptureDeviceCreate OK dev=%p streams=2 (Front=WHITE, Back=BLACK)", dev);
+        fuxi_cam_log("ISPCaptureDeviceCreate OK dev=%p streams=2 (Front=WHITE, Back=BLUE)", dev);
         return noErr;
     }
 }

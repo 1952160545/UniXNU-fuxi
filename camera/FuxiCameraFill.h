@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Solid-color pixel buffer fill helpers for Fuxi Phase 1 mock camera HAL:
 //   - Front camera (PortTypeFront): pure white (unmistakable live preview)
-//   - Rear camera  (PortTypeBack):  pure black
+//   - Rear camera  (PortTypeBack):  vivid royal blue (clearly distinct from black screen)
 // Kept pure C so host ASan+UBSan tests (package/tests/camera_fill_host.c) can verify every pixel format.
 #ifndef FUXI_CAMERA_FILL_H
 #define FUXI_CAMERA_FILL_H
@@ -41,11 +41,21 @@ static inline int fuxi_camera_is_10bit_biplanar(uint32_t pixfmt) {
 
 static inline uint16_t fuxi_camera_luma10_for_role(uint32_t pixfmt, int is_front) {
     if (pixfmt == FUXI_PIXFMT_X420 || pixfmt == FUXI_PIXFMT_X422) {
-        /* 10-bit video range in MSB-aligned 16-bit container: white=940<<6=0xEB00, black=64<<6=0x1000 */
-        return is_front ? 0xEB00u : 0x1000u;
+        /* 10-bit video range in MSB-aligned 16-bit container: white=940<<6=0xEB00, blue=368<<6=0x5C00 */
+        return is_front ? 0xEB00u : 0x5C00u;
     }
-    /* 10-bit full range: white=1023<<6=0xFFC0, black=0 */
-    return is_front ? 0xFFC0u : 0x0000u;
+    /* 10-bit full range: white=1023<<6=0xFFC0, blue=360<<6=0x5A00 */
+    return is_front ? 0xFFC0u : 0x5A00u;
+}
+
+static inline void fuxi_camera_chroma10_for_role(int is_front, uint16_t *cb_out, uint16_t *cr_out) {
+    if (is_front) {
+        *cb_out = 0x8000u; /* neutral 10-bit chroma (512 << 6) */
+        *cr_out = 0x8000u;
+    } else {
+        *cb_out = 0xDC00u; /* vivid blue Cb (~880 << 6) */
+        *cr_out = 0x5A00u; /* vivid blue Cr (~360 << 6) */
+    }
 }
 
 static inline void fuxi_camera_fill_nv12_10bit(uint8_t *y_plane, size_t y_stride,
@@ -53,7 +63,8 @@ static inline void fuxi_camera_fill_nv12_10bit(uint8_t *y_plane, size_t y_stride
                                                uint32_t width, uint32_t height,
                                                uint32_t pixfmt, int is_front) {
     const uint16_t y_val = fuxi_camera_luma10_for_role(pixfmt, is_front);
-    const uint16_t uv_val = 0x8000u; /* neutral 10-bit chroma (512 << 6) */
+    uint16_t cb_val = 0x8000u, cr_val = 0x8000u;
+    fuxi_camera_chroma10_for_role(is_front, &cb_val, &cr_val);
     if (y_plane && y_stride >= (size_t)width * 2u) {
         for (uint32_t row = 0; row < height; ++row) {
             uint16_t *dst = (uint16_t *)(y_plane + (size_t)row * y_stride);
@@ -67,8 +78,9 @@ static inline void fuxi_camera_fill_nv12_10bit(uint8_t *y_plane, size_t y_stride
     if (uv_plane && uv_stride >= (size_t)uv_samples * 2u) {
         for (uint32_t row = 0; row < uv_h; ++row) {
             uint16_t *dst = (uint16_t *)(uv_plane + (size_t)row * uv_stride);
-            for (uint32_t col = 0; col < uv_samples; ++col) {
-                dst[col] = uv_val;
+            for (uint32_t col = 0; col < uv_samples; col += 2u) {
+                dst[col] = cb_val;
+                dst[col + 1u] = cr_val;
             }
         }
     }
@@ -76,9 +88,19 @@ static inline void fuxi_camera_fill_nv12_10bit(uint8_t *y_plane, size_t y_stride
 
 static inline uint8_t fuxi_camera_luma_for_role(uint32_t pixfmt, int is_front) {
     if (pixfmt == FUXI_PIXFMT_420V) {
-        return is_front ? 235u : 16u; /* BT.709 / video-range white vs black */
+        return is_front ? 235u : 92u; /* BT.709 / video-range white vs vivid blue */
     }
-    return is_front ? 255u : 0u;      /* full-range white vs black */
+    return is_front ? 255u : 90u;     /* full-range white vs vivid blue */
+}
+
+static inline void fuxi_camera_chroma_for_role(int is_front, uint8_t *cb_out, uint8_t *cr_out) {
+    if (is_front) {
+        *cb_out = 128u; /* neutral white */
+        *cr_out = 128u;
+    } else {
+        *cb_out = 220u; /* vivid royal blue */
+        *cr_out = 90u;
+    }
 }
 
 static inline void fuxi_camera_fill_nv12(uint8_t *y_plane, size_t y_stride,
@@ -86,7 +108,8 @@ static inline void fuxi_camera_fill_nv12(uint8_t *y_plane, size_t y_stride,
                                          uint32_t width, uint32_t height,
                                          uint32_t pixfmt, int is_front) {
     const uint8_t y_val = fuxi_camera_luma_for_role(pixfmt, is_front);
-    const uint8_t uv_val = 128u; /* neutral chroma (zero saturation) */
+    uint8_t cb_val = 128u, cr_val = 128u;
+    fuxi_camera_chroma_for_role(is_front, &cb_val, &cr_val);
     if (y_plane && y_stride >= width) {
         for (uint32_t row = 0; row < height; ++row) {
             memset(y_plane + (size_t)row * y_stride, y_val, width);
@@ -96,7 +119,15 @@ static inline void fuxi_camera_fill_nv12(uint8_t *y_plane, size_t y_stride,
     const uint32_t uv_w = (width + 1u) & ~1u;
     if (uv_plane && uv_stride >= uv_w) {
         for (uint32_t row = 0; row < uv_h; ++row) {
-            memset(uv_plane + (size_t)row * uv_stride, uv_val, uv_w);
+            uint8_t *dst = uv_plane + (size_t)row * uv_stride;
+            if (cb_val == cr_val) {
+                memset(dst, cb_val, uv_w);
+            } else {
+                for (uint32_t col = 0; col < uv_w; col += 2u) {
+                    dst[col] = cb_val;
+                    dst[col + 1u] = cr_val;
+                }
+            }
         }
     }
 }
@@ -104,7 +135,8 @@ static inline void fuxi_camera_fill_nv12(uint8_t *y_plane, size_t y_stride,
 static inline void fuxi_camera_fill_bgra(uint8_t *base, size_t stride,
                                          uint32_t width, uint32_t height,
                                          int is_front) {
-    const uint32_t px = is_front ? 0xFFFFFFFFu : 0xFF000000u; /* B,G,R,A in little-endian */
+    /* Little-endian BGRA: white=0xFFFFFFFF, vivid royal blue=(B=0xE6,G=0x64,R=0x1E,A=0xFF) */
+    const uint32_t px = is_front ? 0xFFFFFFFFu : 0xFF1E64E6u;
     if (!base || stride < (size_t)width * 4u) return;
     for (uint32_t row = 0; row < height; ++row) {
         uint32_t *dst = (uint32_t *)(base + (size_t)row * stride);

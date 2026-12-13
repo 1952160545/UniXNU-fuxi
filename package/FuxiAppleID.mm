@@ -7,7 +7,9 @@
 #include <arpa/inet.h>
 #include <dlfcn.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <netinet/in.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <unistd.h>
 #include <mach-o/dyld.h>
@@ -420,28 +422,94 @@ static void fuxi_load_absinthe_relay(char *hostOut, size_t hostCap, uint16_t *po
     }
 }
 
+static int fuxi_connect_timeout(const char *host, uint16_t port, int timeout_ms, int *errOut) {
+    if (errOut) *errOut = 0;
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) {
+        if (errOut) *errOut = errno;
+        return -1;
+    }
+    int one = 1;
+    setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+    struct sockaddr_in addr = {};
+    addr.sin_len = sizeof(addr);
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(port);
+    if (inet_pton(AF_INET, host, &addr.sin_addr) != 1) {
+        if (errOut) *errOut = EINVAL;
+        close(fd);
+        return -1;
+    }
+    int flags = fcntl(fd, F_GETFL, 0);
+    if (flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) != 0) {
+        if (errOut) *errOut = errno;
+        close(fd);
+        return -1;
+    }
+    int rc = connect(fd, (struct sockaddr *)&addr, sizeof(addr));
+    if (rc != 0) {
+        if (errno != EINPROGRESS) {
+            if (errOut) *errOut = errno;
+            close(fd);
+            return -1;
+        }
+        struct pollfd pfd = { fd, POLLOUT, 0 };
+        int pr;
+        do {
+            pr = poll(&pfd, 1, timeout_ms);
+        } while (pr < 0 && errno == EINTR);
+        int so_err = 0;
+        socklen_t so_len = sizeof(so_err);
+        if (pr <= 0 || getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_err, &so_len) != 0 || so_err != 0) {
+            if (errOut) *errOut = (pr == 0) ? ETIMEDOUT : (so_err ? so_err : errno);
+            close(fd);
+            return -1;
+        }
+    }
+    fcntl(fd, F_SETFL, flags);
+    return fd;
+}
+
+static BOOL fuxi_absinthe_relay_reachable(void) {
+    static int64_t sLastCheckMs = 0;
+    static BOOL sLastOk = NO;
+    struct timespec ts;
+    int64_t nowMs = (clock_gettime(CLOCK_MONOTONIC, &ts) == 0)
+        ? ((int64_t)ts.tv_sec * 1000LL + ts.tv_nsec / 1000000LL) : 0LL;
+    if (nowMs > 0 && sLastCheckMs > 0 && (nowMs - sLastCheckMs) < 3000LL) {
+        return sLastOk;
+    }
+    char host[64] = {0};
+    uint16_t port = 16969;
+    fuxi_load_absinthe_relay(host, sizeof(host), &port);
+    int err = 0;
+    int fd = fuxi_connect_timeout(host, port, 400, &err);
+    BOOL ok = (fd >= 0);
+    if (fd >= 0) close(fd);
+    sLastCheckMs = nowMs;
+    sLastOk = ok;
+    if (!ok) {
+        os_log_error(gLog, "FuxiAppleID: absinthe relay probe %{public}s:%u unreachable (errno=%d)",
+                     host, (unsigned)port, err);
+    }
+    return ok;
+}
+
 static NSData *fuxi_relay_absinthe_sign(NSData *payload) {
     if (!payload) return nil;
     char host[64] = {0};
     uint16_t port = 16969;
     fuxi_load_absinthe_relay(host, sizeof(host), &port);
-    int fd = socket(AF_INET, SOCK_STREAM, 0);
-    if (fd < 0) return nil;
-    struct timeval tv = {2, 0};
+    int err = 0;
+    int fd = fuxi_connect_timeout(host, port, 600, &err);
+    if (fd < 0) {
+        os_log_error(gLog, "FuxiAppleID: AAAbsintheSigner relay connect %{public}s:%u failed errno=%d",
+                     host, (unsigned)port, err);
+        return nil;
+    }
+    struct timeval tv = {5, 0};
     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
     setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
-    struct sockaddr_in addr = {};
-    addr.sin_family = AF_INET;
-    addr.sin_port = htons(port);
-    if (inet_pton(AF_INET, host, &addr.sin_addr) != 1) {
-        close(fd);
-        return nil;
-    }
-    if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
-        os_log_error(gLog, "FuxiAppleID: AAAbsintheSigner relay connect %s:%u failed errno=%d", host, (unsigned)port, errno);
-        close(fd);
-        return nil;
-    }
     char hdr[256];
     int hl = snprintf(hdr, sizeof(hdr),
                       "POST /absinthe-sign HTTP/1.1\r\nHost: %s:%u\r\nContent-Length: %lu\r\nConnection: close\r\n\r\n",
@@ -511,17 +579,25 @@ static id fuxi_aa_response_init(id self, SEL _cmd, NSHTTPURLResponse *httpResp, 
     if (httpResp) {
         NSString *urlStr = httpResp.URL.absoluteString ?: @"(nil)";
         long code = (long)httpResp.statusCode;
-        NSString *preview = @"";
+        NSString *fullPreview = @"";
         if (data.length > 0 && data.length < 4096) {
-            preview = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding] ?: @"<binary>";
-            preview = [[preview stringByReplacingOccurrencesOfString:@"\n" withString:@" "]
-                       stringByReplacingOccurrencesOfString:@"\r" withString:@" "];
-            if (preview.length > 480) preview = [preview substringToIndex:480];
+            fullPreview = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding] ?: @"<binary>";
+            fullPreview = [[fullPreview stringByReplacingOccurrencesOfString:@"\n" withString:@" "]
+                           stringByReplacingOccurrencesOfString:@"\r" withString:@" "];
         }
+        NSString *preview = (fullPreview.length > 440) ? [fullPreview substringToIndex:440] : fullPreview;
         NSString *reason = httpResp.allHeaderFields[@"x-apple-reason-code"]
             ?: httpResp.allHeaderFields[@"X-Apple-Reason-Code"] ?: @"";
         os_log_error(gLog, "FuxiAppleID: AAResponse status=%ld reason=%{public}@ url=%{public}@ len=%lu body=%{public}@",
                code, reason, urlStr, (unsigned long)data.length, preview);
+        if (code != 200 && fullPreview.length > 440) {
+            for (NSUInteger off = 440; off < fullPreview.length && off < 1760; off += 440) {
+                NSUInteger take = MIN((NSUInteger)440, fullPreview.length - off);
+                NSString *chunk = [fullPreview substringWithRange:NSMakeRange(off, take)];
+                os_log_error(gLog, "FuxiAppleID: AAResponse body[%lu]: %{public}@",
+                       (unsigned long)off, chunk);
+            }
+        }
     }
     return r;
 }
@@ -607,7 +683,8 @@ static void fuxi_patch_gsa_header_dict(NSMutableDictionary *m, NSDictionary *ani
     NSString *mdLu = ani[@"X-Apple-I-MD-LU"] ?: kFuxiMdLuFallback;
     NSString *clientInfo = fuxi_ani_gsa_client_info(ani);
     NSString *devId = fuxi_ani_gsa_device_id(ani);
-    NSString *srlNo = ani[@"X-Apple-I-SRL-NO"] ?: @"0";
+    NSString *srlNo = [ani[@"X-Apple-I-SRL-NO"] isKindOfClass:NSString.class]
+        ? (NSString *)ani[@"X-Apple-I-SRL-NO"] : nil;
     if (ani) {
         if (ani[@"X-Apple-I-MD"]) fuxi_set_ci_dict_value(m, @"X-Apple-I-MD", ani[@"X-Apple-I-MD"]);
         if (ani[@"X-Apple-I-MD-M"]) fuxi_set_ci_dict_value(m, @"X-Apple-I-MD-M", ani[@"X-Apple-I-MD-M"]);
@@ -615,7 +692,7 @@ static void fuxi_patch_gsa_header_dict(NSMutableDictionary *m, NSDictionary *ani
     }
     fuxi_set_ci_dict_value(m, @"X-Apple-I-MD-LU", mdLu);
     if (isGsa || isIcloudSetup) {
-        fuxi_set_ci_dict_value(m, @"X-Apple-I-SRL-NO", srlNo);
+        if (srlNo.length > 0) fuxi_set_ci_dict_value(m, @"X-Apple-I-SRL-NO", srlNo);
         fuxi_set_ci_dict_value(m, @"X-MMe-Client-Info", clientInfo);
         if (devId) {
             fuxi_set_ci_dict_value(m, @"X-Mme-Device-Id", devId);
@@ -646,13 +723,14 @@ static void fuxi_align_icloud_mreq(NSMutableURLRequest *mreq) {
     NSString *clientInfo = fuxi_ani_gsa_client_info(ani);
     NSString *devId = fuxi_ani_gsa_device_id(ani);
     NSString *mdLu = ani[@"X-Apple-I-MD-LU"] ?: kFuxiMdLuFallback;
-    NSString *srlNo = ani[@"X-Apple-I-SRL-NO"] ?: @"0";
+    NSString *srlNo = [ani[@"X-Apple-I-SRL-NO"] isKindOfClass:NSString.class]
+        ? (NSString *)ani[@"X-Apple-I-SRL-NO"] : nil;
     NSMutableDictionary *hdrs = mreq.allHTTPHeaderFields
         ? [mreq.allHTTPHeaderFields mutableCopy] : [NSMutableDictionary dictionary];
     fuxi_strip_baa_keys(hdrs);
     fuxi_set_ci_dict_value(hdrs, @"X-MMe-Client-Info", clientInfo);
     fuxi_set_ci_dict_value(hdrs, @"X-Apple-I-MD-LU", mdLu);
-    fuxi_set_ci_dict_value(hdrs, @"X-Apple-I-SRL-NO", srlNo);
+    if (srlNo.length > 0) fuxi_set_ci_dict_value(hdrs, @"X-Apple-I-SRL-NO", srlNo);
     if (devId) {
         fuxi_set_ci_dict_value(hdrs, @"X-Mme-Device-Id", devId);
         fuxi_set_ci_dict_value(hdrs, @"Device-UDID", devId);
@@ -691,6 +769,18 @@ static void fuxi_aa_ctx_absinthe_hdrs(id self, SEL _cmd, id data, id flowID,
     }
     if (!completion) {
         orig(self, _cmd, data, flowID, completion);
+        return;
+    }
+    /* Match Redwood inject_store26.m: when no LAN Absinthe relay is reachable,
+     * short-circuit asynchronously with (nil, nil) instead of entering orig()
+     * (which either injects poison X-MMe-Nas-E: -42184 or stalls 60s when
+     * AAAbsintheSigner returns nil). */
+    if (!fuxi_absinthe_relay_reachable()) {
+        os_log_error(gLog, "FuxiAppleID: AAURLSessionContext skip local Absinthe (relay unreachable; omit X-MMe-Nas-E)");
+        void (^cb)(NSDictionary *, NSError *) = [completion copy];
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            cb(nil, nil);
+        });
         return;
     }
     void (^cb)(NSDictionary *, NSError *) = [completion copy];
@@ -780,7 +870,8 @@ static NSURLRequest *fuxi_apply_wire_headers(NSURLRequest *req) {
         NSString *devId = fuxi_ani_gsa_device_id(ani);
         NSString *mdLu = ani[@"X-Apple-I-MD-LU"] ?: kFuxiMdLuFallback;
         NSString *clientInfo = fuxi_ani_gsa_client_info(ani);
-        NSString *srlNo = ani[@"X-Apple-I-SRL-NO"] ?: @"0";
+        NSString *srlNo = [ani[@"X-Apple-I-SRL-NO"] isKindOfClass:NSString.class]
+            ? (NSString *)ani[@"X-Apple-I-SRL-NO"] : nil;
 
         NSMutableDictionary *hdrs = mreq.allHTTPHeaderFields
             ? [mreq.allHTTPHeaderFields mutableCopy] : [NSMutableDictionary dictionary];
@@ -820,7 +911,7 @@ static NSURLRequest *fuxi_apply_wire_headers(NSURLRequest *req) {
                             }
                         }
                         fuxi_set_ci_dict_value(cpd, @"X-Apple-I-MD-LU", mdLu);
-                        fuxi_set_ci_dict_value(cpd, @"X-Apple-I-SRL-NO", srlNo);
+                        if (srlNo.length > 0) fuxi_set_ci_dict_value(cpd, @"X-Apple-I-SRL-NO", srlNo);
                         fuxi_set_ci_dict_value(cpd, @"X-Apple-I-Client-Time", fuxi_iso_utc_now());
                         if (fuxi_get_ci_dict_value(cpd, @"X-MMe-Client-Info") != nil) {
                             fuxi_set_ci_dict_value(cpd, @"X-MMe-Client-Info", clientInfo);

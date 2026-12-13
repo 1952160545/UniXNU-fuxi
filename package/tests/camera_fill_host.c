@@ -73,7 +73,8 @@ static void test_abi_offsets(void) {
     assert(offsetof(TestStreamVTable, stream) == 0x10);
 }
 
-static void test_nv12_fill(uint32_t pixfmt, int is_front, uint8_t expect_y) {
+static void test_nv12_fill(uint32_t pixfmt, int is_front, uint8_t expect_y,
+                           uint8_t expect_cb, uint8_t expect_cr) {
     const uint32_t w = 64, h = 48;
     const size_t y_stride = 80;  /* padded > w */
     const size_t uv_stride = 80;
@@ -93,8 +94,9 @@ static void test_nv12_fill(uint32_t pixfmt, int is_front, uint8_t expect_y) {
         }
     }
     for (uint32_t r = 0; r < h / 2; ++r) {
-        for (uint32_t c = 0; c < w; ++c) {
-            assert(uv[r * uv_stride + c] == 128u);
+        for (uint32_t c = 0; c < w; c += 2) {
+            assert(uv[r * uv_stride + c] == expect_cb);
+            assert(uv[r * uv_stride + c + 1] == expect_cr);
         }
         for (uint32_t c = w; c < uv_stride; ++c) {
             assert(uv[r * uv_stride + c] == 0x5A);
@@ -123,7 +125,8 @@ static void test_bgra_fill(int is_front, uint32_t expect_px) {
     free(buf);
 }
 
-static void test_nv12_10bit_fill(uint32_t pixfmt, int is_front, uint16_t expect_y) {
+static void test_nv12_10bit_fill(uint32_t pixfmt, int is_front, uint16_t expect_y,
+                                 uint16_t expect_cb, uint16_t expect_cr) {
     const uint32_t w = 32, h = 24;
     const uint32_t uv_h = (pixfmt == FUXI_PIXFMT_X422) ? h : (h / 2);
     const size_t y_stride = 80;  /* 40 uint16 > 32 */
@@ -147,8 +150,9 @@ static void test_nv12_10bit_fill(uint32_t pixfmt, int is_front, uint16_t expect_
     }
     for (uint32_t r = 0; r < uv_h; ++r) {
         const uint16_t *row = (const uint16_t *)(uv + r * uv_stride);
-        for (uint32_t c = 0; c < w; ++c) {
-            assert(row[c] == 0x8000u);
+        for (uint32_t c = 0; c < w; c += 2) {
+            assert(row[c] == expect_cb);
+            assert(row[c + 1] == expect_cr);
         }
         for (size_t b = (size_t)w * 2u; b < uv_stride; ++b) {
             assert(uv[r * uv_stride + b] == 0x5A);
@@ -160,18 +164,18 @@ static void test_nv12_10bit_fill(uint32_t pixfmt, int is_front, uint16_t expect_
 
 int main(void) {
     test_abi_offsets();
-    test_nv12_fill(FUXI_PIXFMT_420F, 1, 255u);
-    test_nv12_fill(FUXI_PIXFMT_420F, 0, 0u);
-    test_nv12_fill(FUXI_PIXFMT_420V, 1, 235u);
-    test_nv12_fill(FUXI_PIXFMT_420V, 0, 16u);
-    test_nv12_10bit_fill(FUXI_PIXFMT_X420, 1, 0xEB00u);
-    test_nv12_10bit_fill(FUXI_PIXFMT_X420, 0, 0x1000u);
-    test_nv12_10bit_fill(FUXI_PIXFMT_XF20, 1, 0xFFC0u);
-    test_nv12_10bit_fill(FUXI_PIXFMT_XF20, 0, 0x0000u);
-    test_nv12_10bit_fill(FUXI_PIXFMT_X422, 1, 0xEB00u);
-    test_nv12_10bit_fill(FUXI_PIXFMT_X422, 0, 0x1000u);
+    test_nv12_fill(FUXI_PIXFMT_420F, 1, 255u, 128u, 128u);
+    test_nv12_fill(FUXI_PIXFMT_420F, 0, 90u, 220u, 90u);
+    test_nv12_fill(FUXI_PIXFMT_420V, 1, 235u, 128u, 128u);
+    test_nv12_fill(FUXI_PIXFMT_420V, 0, 92u, 220u, 90u);
+    test_nv12_10bit_fill(FUXI_PIXFMT_X420, 1, 0xEB00u, 0x8000u, 0x8000u);
+    test_nv12_10bit_fill(FUXI_PIXFMT_X420, 0, 0x5C00u, 0xDC00u, 0x5A00u);
+    test_nv12_10bit_fill(FUXI_PIXFMT_XF20, 1, 0xFFC0u, 0x8000u, 0x8000u);
+    test_nv12_10bit_fill(FUXI_PIXFMT_XF20, 0, 0x5A00u, 0xDC00u, 0x5A00u);
+    test_nv12_10bit_fill(FUXI_PIXFMT_X422, 1, 0xEB00u, 0x8000u, 0x8000u);
+    test_nv12_10bit_fill(FUXI_PIXFMT_X422, 0, 0x5C00u, 0xDC00u, 0x5A00u);
     test_bgra_fill(1, 0xFFFFFFFFu);
-    test_bgra_fill(0, 0xFF000000u);
+    test_bgra_fill(0, 0xFF1E64E6u);
     printf("PASS: camera_fill_host (NV12/422 8/10-bit 420f/420v/x420/xf20/x422 + BGRA + 24A446 vtable offsets)\n");
     return 0;
 }
