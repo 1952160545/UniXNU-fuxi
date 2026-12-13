@@ -451,8 +451,36 @@ static NSDictionary *fuxi_stream_supported_properties(void) {
         @"SupportedColorSpaces": fuxi_prop_desc(@"Collection", @"ReadOnly"),
         @"VideoOutputsColorInfo": fuxi_prop_desc(@"Collection", @"ReadOnly"),
         @"StyleEngineConfigurations": fuxi_prop_desc(@"Collection", @"ReadWrite"),
+        @"SensorRawOutputBufferPoolRequirements": fuxi_prop_desc(@"Collection", @"ReadOnly"),
+        @"ActiveNondisruptiveSwitchingFormatsSensorRawOutputBufferPoolRequirements": fuxi_prop_desc(@"Collection", @"ReadOnly"),
+        @"SensorRawOutputBufferPool": fuxi_prop_desc(@"BufferPool", @"ReadWrite"),
+        @"SensorRawOutputBufferPools": fuxi_prop_desc(@"Collection", @"ReadWrite"),
+        @"SensorRawOutputRetainedBufferCount": fuxi_prop_desc(@"Number", @"ReadWrite"),
+        @"SensorRawOutputRetainedBufferCounts": fuxi_prop_desc(@"Collection", @"ReadWrite"),
+        @"MaximumFrameRateForSensorRawOutputBufferPoolRequirements": fuxi_prop_desc(@"Number", @"ReadWrite"),
+        @"SceneClassifierVersion": fuxi_prop_desc(@"Number", @"ReadWrite"),
         @"ClientPriority": fuxi_prop_desc(@"Number", @"ReadWrite"),
         @"Clock": fuxi_prop_desc(@"Clock", @"ReadOnly"),
+    };
+}
+
+/* Exact 6 CoreVideo keys required by CMCapture!-[BWFigVideoCaptureDevice sensorRawPixelFormat]
+ * (0x1b0481268 -> sub_1b0481330, verified via zword GOT resolution) and FigCaptureSession.m:10539.
+ * PixelFormatType = 'bxc8' (kCVPixelFormatType_VersatileSenselArray10CompandedIn8), verified in
+ * CoreVideo (dyld_shared_cache_arm64e.09) and CMCapture!BWPhotoEncoderController. */
+static NSDictionary *fuxi_sensor_raw_pool_requirements(const FuxiStreamStorage *st) {
+    const FuxiStreamFormatSpec *table = st->isFront ? kFuxiFrontFormats : kFuxiBackFormats;
+    const size_t count = st->isFront ? (sizeof(kFuxiFrontFormats) / sizeof(kFuxiFrontFormats[0]))
+                                     : (sizeof(kFuxiBackFormats) / sizeof(kFuxiBackFormats[0]));
+    size_t idx = (st->formatIndex >= 0 && (size_t)st->formatIndex < count) ? (size_t)st->formatIndex : 0u;
+    const FuxiStreamFormatSpec *spec = &table[idx];
+    return @{
+        @"MinimumBufferCount": @4,
+        @"Width": @(spec->sensorW),
+        @"Height": @(spec->sensorH),
+        @"BytesPerRowAlignment": @64,
+        @"PlaneAlignment": @4096,
+        @"PixelFormatType": @(FUXI_PIXFMT_BXC8),
     };
 }
 
@@ -778,6 +806,38 @@ static OSStatus fuxi_stream_copy_property(FuxiBaseObjectRef obj, CFStringRef key
         } else {
             val = CFBridgingRetain(@{});
         }
+    } else if ([k isEqualToString:@"SensorRawOutputBufferPoolRequirements"]) {
+        val = CFBridgingRetain(fuxi_sensor_raw_pool_requirements(st));
+    } else if ([k isEqualToString:@"ActiveNondisruptiveSwitchingFormatsSensorRawOutputBufferPoolRequirements"]) {
+        val = CFBridgingRetain(@[ fuxi_sensor_raw_pool_requirements(st) ]);
+    } else if ([k isEqualToString:@"SensorRawOutputBufferPool"]) {
+        if (st->extraProps && CFDictionaryContainsKey((CFDictionaryRef)st->extraProps, key)) {
+            CFTypeRef found = CFDictionaryGetValue((CFDictionaryRef)st->extraProps, key);
+            val = found ? CFRetain(found) : NULL;
+        }
+    } else if ([k isEqualToString:@"SensorRawOutputBufferPools"] ||
+               [k isEqualToString:@"SensorRawOutputRetainedBufferCounts"]) {
+        if (st->extraProps && CFDictionaryContainsKey((CFDictionaryRef)st->extraProps, key)) {
+            CFTypeRef found = CFDictionaryGetValue((CFDictionaryRef)st->extraProps, key);
+            val = found ? CFRetain(found) : CFBridgingRetain(@{});
+        } else {
+            val = CFBridgingRetain(@{});
+        }
+    } else if ([k isEqualToString:@"SensorRawOutputRetainedBufferCount"] ||
+               [k isEqualToString:@"SceneClassifierVersion"]) {
+        if (st->extraProps && CFDictionaryContainsKey((CFDictionaryRef)st->extraProps, key)) {
+            CFTypeRef found = CFDictionaryGetValue((CFDictionaryRef)st->extraProps, key);
+            val = found ? CFRetain(found) : CFBridgingRetain(@0);
+        } else {
+            val = CFBridgingRetain(@0);
+        }
+    } else if ([k isEqualToString:@"MaximumFrameRateForSensorRawOutputBufferPoolRequirements"]) {
+        if (st->extraProps && CFDictionaryContainsKey((CFDictionaryRef)st->extraProps, key)) {
+            CFTypeRef found = CFDictionaryGetValue((CFDictionaryRef)st->extraProps, key);
+            val = found ? CFRetain(found) : CFBridgingRetain(@(st->maxFps));
+        } else {
+            val = CFBridgingRetain(@(st->maxFps));
+        }
     } else if ([k isEqualToString:@"ClientPriority"]) {
         if (st->extraProps && CFDictionaryContainsKey((CFDictionaryRef)st->extraProps, key)) {
             CFTypeRef found = CFDictionaryGetValue((CFDictionaryRef)st->extraProps, key);
@@ -1017,6 +1077,24 @@ static OSStatus fuxi_stream_set_property(FuxiBaseObjectRef obj, CFStringRef key,
     } else if ([k isEqualToString:@"MultipleOutputSupportEnabled"]) {
         if (value && [(__bridge id)value respondsToSelector:@selector(boolValue)]) {
             st->multiOutputEnabled = [(__bridge id)value boolValue];
+        }
+    } else if ([k isEqualToString:@"SensorRawOutputBufferPool"] ||
+               [k isEqualToString:@"SensorRawOutputBufferPools"] ||
+               [k isEqualToString:@"SensorRawOutputRetainedBufferCount"] ||
+               [k isEqualToString:@"SensorRawOutputRetainedBufferCounts"] ||
+               [k isEqualToString:@"MaximumFrameRateForSensorRawOutputBufferPoolRequirements"] ||
+               [k isEqualToString:@"SceneClassifierVersion"]) {
+        if (!st->extraProps) {
+            st->extraProps = CFDictionaryCreateMutable(kCFAllocatorDefault, 0,
+                                                       &kCFTypeDictionaryKeyCallBacks,
+                                                       &kCFTypeDictionaryValueCallBacks);
+        }
+        if (st->extraProps) {
+            if (value) {
+                CFDictionarySetValue((CFMutableDictionaryRef)st->extraProps, key, value);
+            } else {
+                CFDictionaryRemoveValue((CFMutableDictionaryRef)st->extraProps, key);
+            }
         }
     } else {
         if (!st->extraProps) {
