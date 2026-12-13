@@ -87,7 +87,7 @@ typedef struct {
     uint64_t version;
     OSStatus (* FUXI_PA_FUNC(0x0d9f) start)(FuxiBaseObjectRef stream);
     OSStatus (* FUXI_PA_FUNC(0x82f5) stop)(FuxiBaseObjectRef stream);
-    OSStatus (* FUXI_PA_FUNC(0xd980) addAttachments)(FuxiBaseObjectRef stream, CFTypeRef arg);
+    OSStatus (* FUXI_PA_FUNC(0xd980) addAttachments)(FuxiBaseObjectRef stream, CMSampleBufferRef sampleBuffer, CFDictionaryRef options);
     OSStatus (* FUXI_PA_FUNC(0x1c5f) v3Noop)(FuxiBaseObjectRef stream);
 } FuxiFigCaptureStreamClass;
 
@@ -459,8 +459,56 @@ static NSDictionary *fuxi_stream_supported_properties(void) {
         @"SensorRawOutputRetainedBufferCounts": fuxi_prop_desc(@"Collection", @"ReadWrite"),
         @"MaximumFrameRateForSensorRawOutputBufferPoolRequirements": fuxi_prop_desc(@"Number", @"ReadWrite"),
         @"SceneClassifierVersion": fuxi_prop_desc(@"Number", @"ReadWrite"),
+        @"ColorSpace": fuxi_prop_desc(@"Number", @"ReadWrite"),
+        @"Streaming_YCbCrMatrix": fuxi_prop_desc(@"String", @"ReadWrite"),
+        @"ZoomFactor": fuxi_prop_desc(@"Number", @"ReadWrite"),
+        @"MaxZoomFactor": fuxi_prop_desc(@"Number", @"ReadOnly"),
+        @"SecondaryScalerZoomFactor": fuxi_prop_desc(@"Number", @"ReadWrite"),
+        @"IntermediateTapZoomFactor": fuxi_prop_desc(@"Number", @"ReadWrite"),
+        @"MaxExposureDuration": fuxi_prop_desc(@"Collection", @"ReadWrite"),
+        @"ExposureMode": fuxi_prop_desc(@"Number", @"ReadWrite"),
+        @"FocusMode": fuxi_prop_desc(@"Number", @"ReadWrite"),
+        @"WhiteBalanceMode": fuxi_prop_desc(@"Number", @"ReadWrite"),
+        @"VideoStabilizationStrength": fuxi_prop_desc(@"Number", @"ReadWrite"),
+        @"FrameMetadataEnabled": fuxi_prop_desc(@"Boolean", @"ReadWrite"),
+        @"DecouplePrimaryScalerFromStreaming": fuxi_prop_desc(@"Boolean", @"ReadWrite"),
+        @"DecoupleBackEndFromStreaming": fuxi_prop_desc(@"Boolean", @"ReadWrite"),
+        @"StreamingFaceTrackingSuspended": fuxi_prop_desc(@"Boolean", @"ReadWrite"),
+        @"StreamingForegroundSegmentationSuspended": fuxi_prop_desc(@"Boolean", @"ReadWrite"),
+        @"VibeMitigationEnabled": fuxi_prop_desc(@"Boolean", @"ReadWrite"),
+        @"CameraChannelIndex": fuxi_prop_desc(@"Number", @"ReadOnly"),
+        @"GeometricDistortionCorrectedRects": fuxi_prop_desc(@"Collection", @"ReadOnly"),
+        @"StreamingTuningProfile": fuxi_prop_desc(@"Number", @"ReadWrite"),
         @"ClientPriority": fuxi_prop_desc(@"Number", @"ReadWrite"),
         @"Clock": fuxi_prop_desc(@"Clock", @"ReadOnly"),
+    };
+}
+
+static NSDictionary *fuxi_make_frame_metadata(bool isFront, int32_t fmtIdx, double maxFps, CMTime pts, uint64_t frameNum) {
+    const FuxiStreamFormatSpec *table = isFront ? kFuxiFrontFormats : kFuxiBackFormats;
+    const size_t count = isFront ? (sizeof(kFuxiFrontFormats) / sizeof(kFuxiFrontFormats[0]))
+                                 : (sizeof(kFuxiBackFormats) / sizeof(kFuxiBackFormats[0]));
+    size_t idx = (fmtIdx >= 0 && (size_t)fmtIdx < count) ? (size_t)fmtIdx : 0u;
+    const FuxiStreamFormatSpec *spec = &table[idx];
+    int64_t tsNs = (pts.timescale > 0) ? (int64_t)(((__int128)pts.value * 1000000000LL) / pts.timescale) : 0;
+    return @{
+        @"PortType": isFront ? @"PortTypeFrontSuperWide" : @"PortTypeBack",
+        @"SensorID": isFront ? @0x0914 : @0x0904,
+        @"RawSensorWidth": @(spec->sensorW),
+        @"RawSensorHeight": @(spec->sensorH),
+        @"FinalCropRect": @{ @"X": @0.0, @"Y": @0.0, @"Width": @1.0, @"Height": @1.0 },
+        @"ExposureTime": @(1.0 / 30.0),
+        @"CurrentFrameRate": @(maxFps > 0.0 ? maxFps : 30.0),
+        @"Gain": @1.0,
+        @"NormalizedSNR": @25.0,
+        @"LuxLevel": @500,
+        @"FocalLenIn35mmFilm": isFront ? @23 : @26,
+        @"Timestamp": @(tsNs),
+        @"FrameCount": @(frameNum),
+        @"FocusPosition": @128,
+        @"AEStable": @YES,
+        @"AFStable": @YES,
+        @"AWBStable": @YES,
     };
 }
 
@@ -574,11 +622,15 @@ static void fuxi_deliver_frame(FuxiStreamStorage *st, bool stillOnly) {
     NSDictionary *handlers = nil;
     NSDictionary *pools = nil;
     CMBufferQueueRef stillQ = NULL;
+    int32_t fmtIdx = 0;
+    double maxFps = 30.0;
     os_unfair_lock_lock(&st->lock);
     if (st->invalidated || (!stillOnly && !st->running)) {
         os_unfair_lock_unlock(&st->lock);
         return;
     }
+    fmtIdx = st->formatIndex;
+    maxFps = st->maxFps;
     enabled = st->outputsEnabled ? [(__bridge NSDictionary *)st->outputsEnabled copy] : nil;
     configs = st->outputConfigs ? [(__bridge NSDictionary *)st->outputConfigs copy] : nil;
     handlers = st->outputHandlers ? [(__bridge NSDictionary *)st->outputHandlers copy] : nil;
@@ -624,6 +676,11 @@ static void fuxi_deliver_frame(FuxiStreamStorage *st, bool stillOnly) {
             CVPixelBufferRef pb = fuxi_create_filled_pixel_buffer(st, outID, cfg, pool);
             if (!pb) continue;
 
+            uint64_t seq = __atomic_load_n(&st->framesSent, __ATOMIC_RELAXED) + 1ULL;
+            NSDictionary *meta = fuxi_make_frame_metadata(st->isFront, fmtIdx, maxFps, pts, seq);
+            CVBufferSetAttachment(pb, CFSTR("MetadataDictionary"), (__bridge CFDictionaryRef)meta,
+                                  kCVAttachmentMode_ShouldPropagate);
+
             if (pbBlockObj) {
                 FuxiPixelBufferHandler h = (FuxiPixelBufferHandler)pbBlockObj;
                 h(pb, pts);
@@ -638,6 +695,8 @@ static void fuxi_deliver_frame(FuxiStreamStorage *st, bool stillOnly) {
                     };
                     CMSampleBufferRef sbuf = NULL;
                     if (CMSampleBufferCreateForImageBuffer(kCFAllocatorDefault, pb, true, NULL, NULL, fdesc, &timing, &sbuf) == noErr && sbuf) {
+                        CMSetAttachment(sbuf, CFSTR("MetadataDictionary"), (__bridge CFDictionaryRef)meta,
+                                        kCMAttachmentMode_ShouldPropagate);
                         FuxiSampleBufferHandler h = (FuxiSampleBufferHandler)sbBlockObj;
                         h(sbuf);
                         CFRelease(sbuf);
@@ -837,6 +896,70 @@ static OSStatus fuxi_stream_copy_property(FuxiBaseObjectRef obj, CFStringRef key
             val = found ? CFRetain(found) : CFBridgingRetain(@(st->maxFps));
         } else {
             val = CFBridgingRetain(@(st->maxFps));
+        }
+    } else if ([k isEqualToString:@"MaxZoomFactor"]) {
+        val = CFBridgingRetain(@16.0);
+    } else if ([k isEqualToString:@"CameraChannelIndex"]) {
+        val = CFBridgingRetain(st->isFront ? @1 : @0);
+    } else if ([k isEqualToString:@"GeometricDistortionCorrectedRects"] ||
+               [k isEqualToString:@"MaxExposureDuration"]) {
+        if (st->extraProps && CFDictionaryContainsKey((CFDictionaryRef)st->extraProps, key)) {
+            CFTypeRef found = CFDictionaryGetValue((CFDictionaryRef)st->extraProps, key);
+            val = found ? CFRetain(found) : CFBridgingRetain(@{});
+        } else {
+            val = CFBridgingRetain(@{});
+        }
+    } else if ([k isEqualToString:@"Streaming_YCbCrMatrix"]) {
+        if (st->extraProps && CFDictionaryContainsKey((CFDictionaryRef)st->extraProps, key)) {
+            CFTypeRef found = CFDictionaryGetValue((CFDictionaryRef)st->extraProps, key);
+            val = found ? CFRetain(found) : CFRetain(kCVImageBufferYCbCrMatrix_ITU_R_709_2);
+        } else {
+            val = CFRetain(kCVImageBufferYCbCrMatrix_ITU_R_709_2);
+        }
+    } else if ([k isEqualToString:@"ZoomFactor"] ||
+               [k isEqualToString:@"SecondaryScalerZoomFactor"] ||
+               [k isEqualToString:@"IntermediateTapZoomFactor"]) {
+        if (st->extraProps && CFDictionaryContainsKey((CFDictionaryRef)st->extraProps, key)) {
+            CFTypeRef found = CFDictionaryGetValue((CFDictionaryRef)st->extraProps, key);
+            val = found ? CFRetain(found) : CFBridgingRetain(@1.0);
+        } else {
+            val = CFBridgingRetain(@1.0);
+        }
+    } else if ([k isEqualToString:@"ColorSpace"] ||
+               [k isEqualToString:@"VideoStabilizationStrength"] ||
+               [k isEqualToString:@"StreamingTuningProfile"]) {
+        if (st->extraProps && CFDictionaryContainsKey((CFDictionaryRef)st->extraProps, key)) {
+            CFTypeRef found = CFDictionaryGetValue((CFDictionaryRef)st->extraProps, key);
+            val = found ? CFRetain(found) : CFBridgingRetain(@0);
+        } else {
+            val = CFBridgingRetain(@0);
+        }
+    } else if ([k isEqualToString:@"ExposureMode"] ||
+               [k isEqualToString:@"FocusMode"] ||
+               [k isEqualToString:@"WhiteBalanceMode"]) {
+        if (st->extraProps && CFDictionaryContainsKey((CFDictionaryRef)st->extraProps, key)) {
+            CFTypeRef found = CFDictionaryGetValue((CFDictionaryRef)st->extraProps, key);
+            val = found ? CFRetain(found) : CFBridgingRetain(@2);
+        } else {
+            val = CFBridgingRetain(@2);
+        }
+    } else if ([k isEqualToString:@"FrameMetadataEnabled"]) {
+        if (st->extraProps && CFDictionaryContainsKey((CFDictionaryRef)st->extraProps, key)) {
+            CFTypeRef found = CFDictionaryGetValue((CFDictionaryRef)st->extraProps, key);
+            val = found ? CFRetain(found) : CFRetain(kCFBooleanTrue);
+        } else {
+            val = CFRetain(kCFBooleanTrue);
+        }
+    } else if ([k isEqualToString:@"DecouplePrimaryScalerFromStreaming"] ||
+               [k isEqualToString:@"DecoupleBackEndFromStreaming"] ||
+               [k isEqualToString:@"StreamingFaceTrackingSuspended"] ||
+               [k isEqualToString:@"StreamingForegroundSegmentationSuspended"] ||
+               [k isEqualToString:@"VibeMitigationEnabled"]) {
+        if (st->extraProps && CFDictionaryContainsKey((CFDictionaryRef)st->extraProps, key)) {
+            CFTypeRef found = CFDictionaryGetValue((CFDictionaryRef)st->extraProps, key);
+            val = found ? CFRetain(found) : CFRetain(kCFBooleanFalse);
+        } else {
+            val = CFRetain(kCFBooleanFalse);
         }
     } else if ([k isEqualToString:@"ClientPriority"]) {
         if (st->extraProps && CFDictionaryContainsKey((CFDictionaryRef)st->extraProps, key)) {
@@ -1064,9 +1187,14 @@ static OSStatus fuxi_stream_set_property(FuxiBaseObjectRef obj, CFStringRef key,
         fuxi_cf_replace(&st->outputHandlers, value);
         if (value && [(__bridge id)value isKindOfClass:NSDictionary.class]) {
             NSDictionary *d = (__bridge NSDictionary *)value;
-            fuxi_cam_log("stream(%s) VideoOutputHandlers outputs=[%s]",
+            id ps = d[@"PrimaryScaler"];
+            NSString *psKeys = [ps isKindOfClass:NSDictionary.class]
+                                   ? [[((NSDictionary *)ps).allKeys componentsJoinedByString:@","] copy]
+                                   : @"-";
+            fuxi_cam_log("stream(%s) VideoOutputHandlers outputs=[%s] PrimaryScaler=[%s]",
                          st->isFront ? "Front" : "Back",
-                         [[d.allKeys componentsJoinedByString:@","] UTF8String]);
+                         [[d.allKeys componentsJoinedByString:@","] UTF8String],
+                         psKeys.UTF8String);
         }
     } else if ([k isEqualToString:@"BufferPoolsByOutput"]) {
         fuxi_cf_replace(&st->bufferPools, value);
@@ -1083,7 +1211,24 @@ static OSStatus fuxi_stream_set_property(FuxiBaseObjectRef obj, CFStringRef key,
                [k isEqualToString:@"SensorRawOutputRetainedBufferCount"] ||
                [k isEqualToString:@"SensorRawOutputRetainedBufferCounts"] ||
                [k isEqualToString:@"MaximumFrameRateForSensorRawOutputBufferPoolRequirements"] ||
-               [k isEqualToString:@"SceneClassifierVersion"]) {
+               [k isEqualToString:@"SceneClassifierVersion"] ||
+               [k isEqualToString:@"ColorSpace"] ||
+               [k isEqualToString:@"Streaming_YCbCrMatrix"] ||
+               [k isEqualToString:@"ZoomFactor"] ||
+               [k isEqualToString:@"SecondaryScalerZoomFactor"] ||
+               [k isEqualToString:@"IntermediateTapZoomFactor"] ||
+               [k isEqualToString:@"MaxExposureDuration"] ||
+               [k isEqualToString:@"ExposureMode"] ||
+               [k isEqualToString:@"FocusMode"] ||
+               [k isEqualToString:@"WhiteBalanceMode"] ||
+               [k isEqualToString:@"VideoStabilizationStrength"] ||
+               [k isEqualToString:@"FrameMetadataEnabled"] ||
+               [k isEqualToString:@"DecouplePrimaryScalerFromStreaming"] ||
+               [k isEqualToString:@"DecoupleBackEndFromStreaming"] ||
+               [k isEqualToString:@"StreamingFaceTrackingSuspended"] ||
+               [k isEqualToString:@"StreamingForegroundSegmentationSuspended"] ||
+               [k isEqualToString:@"VibeMitigationEnabled"] ||
+               [k isEqualToString:@"StreamingTuningProfile"]) {
         if (!st->extraProps) {
             st->extraProps = CFDictionaryCreateMutable(kCFAllocatorDefault, 0,
                                                        &kCFTypeDictionaryKeyCallBacks,
@@ -1183,9 +1328,23 @@ static OSStatus fuxi_stream_stop(FuxiBaseObjectRef obj) {
     return noErr;
 }
 
-static OSStatus fuxi_stream_add_attachments(FuxiBaseObjectRef obj, CFTypeRef arg) {
-    (void)obj;
-    (void)arg;
+static OSStatus fuxi_stream_add_attachments(FuxiBaseObjectRef obj, CMSampleBufferRef sampleBuffer, CFDictionaryRef options) {
+    (void)options;
+    if (!obj || !sampleBuffer) return noErr;
+    FuxiStreamStorage *st = (FuxiStreamStorage *)gCMBaseObjectGetDerivedStorage(obj);
+    if (!st) return noErr;
+    if (!CMGetAttachment(sampleBuffer, CFSTR("MetadataDictionary"), NULL)) {
+        os_unfair_lock_lock(&st->lock);
+        int32_t fmtIdx = st->formatIndex;
+        double maxFps = st->maxFps;
+        os_unfair_lock_unlock(&st->lock);
+        CMTime pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer);
+        if (!CMTIME_IS_VALID(pts)) pts = CMClockGetTime(CMClockGetHostTimeClock());
+        uint64_t seq = __atomic_load_n(&st->framesSent, __ATOMIC_RELAXED);
+        NSDictionary *meta = fuxi_make_frame_metadata(st->isFront, fmtIdx, maxFps, pts, seq);
+        CMSetAttachment(sampleBuffer, CFSTR("MetadataDictionary"), (__bridge CFDictionaryRef)meta,
+                        kCMAttachmentMode_ShouldPropagate);
+    }
     return noErr;
 }
 
