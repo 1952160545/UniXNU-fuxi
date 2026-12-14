@@ -840,15 +840,29 @@ static void fuxi_deliver_frame(FuxiStreamStorage *st, bool stillOnly, NSDictiona
                     CFRelease(fdesc);
                 }
             }
+            OSType pbFmt = CVPixelBufferGetPixelFormatType(pb);
+            unsigned pbW = (unsigned)CVPixelBufferGetWidth(pb);
+            unsigned pbH = (unsigned)CVPixelBufferGetHeight(pb);
+            int pbPlanar = CVPixelBufferIsPlanar(pb) ? 1 : 0;
+            unsigned long pbPlanes = (unsigned long)CVPixelBufferGetPlaneCount(pb);
             CFRelease(pb);
 
             if (sentThisOut) {
                 delivered = true;
                 uint64_t n = __atomic_add_fetch(&st->framesSent, 1ULL, __ATOMIC_RELAXED);
                 if (stillOnly || n == 1 || (n % 300ULL) == 0) {
-                    fuxi_cam_log("stream(%s) delivered frame #%llu out=%s still=%d",
+                    uint8_t b0 = (uint8_t)((pbFmt >> 24) & 0xffu);
+                    uint8_t b1 = (uint8_t)((pbFmt >> 16) & 0xffu);
+                    uint8_t b2 = (uint8_t)((pbFmt >> 8) & 0xffu);
+                    uint8_t b3 = (uint8_t)(pbFmt & 0xffu);
+                    fuxi_cam_log("stream(%s) delivered frame #%llu out=%s still=%d fmt=%c%c%c%c %ux%u planar=%d/%lu pool=%d",
                                  st->isFront ? "Front-WHITE" : "Back-BLUE",
-                                 (unsigned long long)n, outID.UTF8String ?: "?", stillOnly ? 1 : 0);
+                                 (unsigned long long)n, outID.UTF8String ?: "?", stillOnly ? 1 : 0,
+                                 (b0 >= 32 && b0 < 127) ? (char)b0 : '?',
+                                 (b1 >= 32 && b1 < 127) ? (char)b1 : '?',
+                                 (b2 >= 32 && b2 < 127) ? (char)b2 : '?',
+                                 (b3 >= 32 && b3 < 127) ? (char)b3 : '?',
+                                 pbW, pbH, pbPlanar, pbPlanes, pool != NULL ? 1 : 0);
                 }
             }
         }
@@ -2005,6 +2019,10 @@ static void fuxi_sbp_node_render(id self, SEL _cmd, CMSampleBufferRef sampleBuff
     (void)_cmd;
     (void)input;
     if (!self) return;
+    static unsigned sPassCnt = 0;
+    if (sPassCnt++ < 8) {
+        fuxi_cam_log("Path B1 passthrough %s renderSampleBuffer", object_getClassName(self));
+    }
     id output = ((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("output"));
     if (output) {
         ((void (*)(id, SEL, CMSampleBufferRef))objc_msgSend)(output, sel_registerName("emitSampleBuffer:"), sampleBuffer);

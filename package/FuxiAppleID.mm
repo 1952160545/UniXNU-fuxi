@@ -470,6 +470,54 @@ static int fuxi_connect_timeout(const char *host, uint16_t port, int timeout_ms,
     return fd;
 }
 
+static NSData *fuxi_http_request_raw(const char *host, uint16_t port, const char *method,
+                                     const char *reqPath, NSData *payload,
+                                     int connTimeoutMs, int ioTimeoutSec, int *statusOut, int *errOut) {
+    if (statusOut) *statusOut = 0;
+    if (errOut) *errOut = 0;
+    int err = 0;
+    int fd = fuxi_connect_timeout(host, port, connTimeoutMs, &err);
+    if (fd < 0 && err == ETIMEDOUT && connTimeoutMs >= 2500) {
+        fd = fuxi_connect_timeout(host, port, connTimeoutMs, &err);
+    }
+    if (fd < 0) {
+        if (errOut) *errOut = err;
+        return nil;
+    }
+    struct timeval tv = {ioTimeoutSec, 0};
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+    char hdr[256];
+    int hl = snprintf(hdr, sizeof(hdr),
+                      "%s %s HTTP/1.1\r\nHost: %s:%u\r\nContent-Length: %lu\r\nConnection: close\r\n\r\n",
+                      method, reqPath, host, (unsigned)port, (unsigned long)payload.length);
+    send(fd, hdr, (size_t)hl, 0);
+    if (payload.length > 0) send(fd, payload.bytes, payload.length, 0);
+    NSMutableData *resp = [NSMutableData data];
+    char buf[2048];
+    ssize_t n;
+    while ((n = recv(fd, buf, sizeof(buf), 0)) > 0) {
+        [resp appendBytes:buf length:(NSUInteger)n];
+    }
+    if (n < 0 && resp.length == 0 && errOut) *errOut = errno;
+    close(fd);
+    NSData *sep = [@"\r\n\r\n" dataUsingEncoding:NSUTF8StringEncoding];
+    NSRange r = [resp rangeOfData:sep options:0 range:NSMakeRange(0, resp.length)];
+    if (r.location == NSNotFound) {
+        if (errOut && *errOut == 0) *errOut = EPROTO;
+        return nil;
+    }
+    NSString *hdrStr = [[NSString alloc] initWithBytes:resp.bytes length:r.location encoding:NSUTF8StringEncoding] ?: @"";
+    int code = 0;
+    if (hdrStr.length >= 12) {
+        const char *sp = strchr(hdrStr.UTF8String, ' ');
+        if (sp) code = atoi(sp + 1);
+    }
+    if (statusOut) *statusOut = code;
+    if (code != 200) return nil;
+    return [resp subdataWithRange:NSMakeRange(NSMaxRange(r), resp.length - NSMaxRange(r))];
+}
+
 static BOOL fuxi_absinthe_relay_reachable(void) {
     static int64_t sLastCheckMs = 0;
     static BOOL sLastOk = NO;
@@ -480,96 +528,46 @@ static BOOL fuxi_absinthe_relay_reachable(void) {
     if (nowMs > 0 && sLastCheckMs > 0 && (nowMs - sLastCheckMs) < ttlMs) {
         return sLastOk;
     }
-    char host[64] = {0};
-    uint16_t port = 16969;
-    fuxi_load_absinthe_relay(host, sizeof(host), &port);
-    int err = 0;
-    /* fuxi-wifi can lose ~20% of single SYN frames; 2500 ms covers two BSD TCP SYN
-     * retransmits (0s + 1s + 2s) and sends a real GET /healthz so no half-open probe
-     * socket stalls downstream bridges or QEMU slirp. */
-    int fd = fuxi_connect_timeout(host, port, 2500, &err);
-    BOOL ok = NO;
-    if (fd >= 0) {
-        struct timeval tv = {2, 500000};
-        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
-        char req[160];
-        int rl = snprintf(req, sizeof(req),
-                          "GET /healthz HTTP/1.1\r\nHost: %s:%u\r\nConnection: close\r\n\r\n",
-                          host, (unsigned)port);
-        if (send(fd, req, (size_t)rl, 0) > 0) {
-            char buf[256] = {0};
-            ssize_t n = recv(fd, buf, sizeof(buf) - 1, 0);
-            if (n > 0 && (strstr(buf, "200 OK") != NULL || strstr(buf, "\"ok\"") != NULL)) {
-                ok = YES;
-            } else {
-                err = (n < 0) ? errno : EPROTO;
-            }
-        } else {
-            err = errno;
-        }
-        close(fd);
+    int st = 0, err = 0;
+    /* Prefer unsandboxed local fuxi-anisetted proxy (127.0.0.1:6969/absinthe-healthz) so
+     * sandboxed daemons like accountsd/cloudd/appstored never hit errno=1 (EPERM) on LAN. */
+    NSData *body = fuxi_http_request_raw("127.0.0.1", 6969, "GET", "/absinthe-healthz", nil, 1000, 6, &st, &err);
+    BOOL ok = (st == 200 && body.length > 0);
+    if (!ok && (st == 0 || st == 404)) {
+        char host[64] = {0};
+        uint16_t port = 16969;
+        fuxi_load_absinthe_relay(host, sizeof(host), &port);
+        body = fuxi_http_request_raw(host, port, "GET", "/healthz", nil, 2500, 3, &st, &err);
+        ok = (st == 200 && body.length > 0);
     }
     sLastCheckMs = nowMs;
     sLastOk = ok;
     if (!ok) {
-        os_log_error(gLog, "FuxiAppleID: absinthe relay /healthz %{public}s:%u unreachable (errno=%d)",
-                     host, (unsigned)port, err);
+        os_log_error(gLog, "FuxiAppleID: absinthe relay /healthz unreachable (http=%d errno=%d)", st, err);
     } else {
-        os_log_error(gLog, "FuxiAppleID: absinthe relay /healthz %{public}s:%u OK", host, (unsigned)port);
+        os_log_error(gLog, "FuxiAppleID: absinthe relay /healthz OK");
     }
     return ok;
 }
 
 static NSData *fuxi_relay_absinthe_sign(NSData *payload) {
     if (!payload) return nil;
-    char host[64] = {0};
-    uint16_t port = 16969;
-    fuxi_load_absinthe_relay(host, sizeof(host), &port);
-    int err = 0;
-    int fd = fuxi_connect_timeout(host, port, 3000, &err);
-    if (fd < 0 && err == ETIMEDOUT) {
-        os_log_error(gLog, "FuxiAppleID: AAAbsintheSigner relay connect %{public}s:%u timed out, retrying once",
-                     host, (unsigned)port);
-        fd = fuxi_connect_timeout(host, port, 3000, &err);
+    int st = 0, err = 0;
+    NSData *sig = fuxi_http_request_raw("127.0.0.1", 6969, "POST", "/absinthe-sign", payload, 1500, 22, &st, &err);
+    if (st == 200 && sig.length > 0) {
+        return sig;
     }
-    if (fd < 0) {
-        os_log_error(gLog, "FuxiAppleID: AAAbsintheSigner relay connect %{public}s:%u failed errno=%d",
-                     host, (unsigned)port, err);
-        return nil;
+    if (st == 0 || st == 404) {
+        char host[64] = {0};
+        uint16_t port = 16969;
+        fuxi_load_absinthe_relay(host, sizeof(host), &port);
+        sig = fuxi_http_request_raw(host, port, "POST", "/absinthe-sign", payload, 3000, 15, &st, &err);
+        if (st == 200 && sig.length > 0) {
+            return sig;
+        }
     }
-    struct timeval tv = {15, 0};
-    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
-    char hdr[256];
-    int hl = snprintf(hdr, sizeof(hdr),
-                      "POST /absinthe-sign HTTP/1.1\r\nHost: %s:%u\r\nContent-Length: %lu\r\nConnection: close\r\n\r\n",
-                      host, (unsigned)port, (unsigned long)payload.length);
-    send(fd, hdr, (size_t)hl, 0);
-    if (payload.length > 0) send(fd, payload.bytes, payload.length, 0);
-    NSMutableData *resp = [NSMutableData data];
-    char buf[2048];
-    ssize_t n;
-    while ((n = recv(fd, buf, sizeof(buf), 0)) > 0) {
-        [resp appendBytes:buf length:(NSUInteger)n];
-    }
-    close(fd);
-    NSData *sep = [@"\r\n\r\n" dataUsingEncoding:NSUTF8StringEncoding];
-    NSRange r = [resp rangeOfData:sep options:0 range:NSMakeRange(0, resp.length)];
-    if (r.location == NSNotFound) {
-        os_log_error(gLog, "FuxiAppleID: AAAbsintheSigner relay %s:%u malformed resp len=%lu",
-                     host, (unsigned)port, (unsigned long)resp.length);
-        return nil;
-    }
-    NSString *hdrStr = [[NSString alloc] initWithBytes:resp.bytes length:r.location encoding:NSUTF8StringEncoding] ?: @"";
-    if (![hdrStr hasPrefix:@"HTTP/1.1 200"] && ![hdrStr hasPrefix:@"HTTP/1.0 200"]) {
-        NSRange eol = [hdrStr rangeOfString:@"\r\n"];
-        NSString *statusLine = (eol.location != NSNotFound) ? [hdrStr substringToIndex:eol.location] : hdrStr;
-        os_log_error(gLog, "FuxiAppleID: AAAbsintheSigner relay %s:%u non-200 status=%{public}@", host, (unsigned)port, statusLine);
-        return nil;
-    }
-    NSData *sig = [resp subdataWithRange:NSMakeRange(NSMaxRange(r), resp.length - NSMaxRange(r))];
-    return sig.length > 0 ? sig : nil;
+    os_log_error(gLog, "FuxiAppleID: AAAbsintheSigner relay sign failed (http=%d errno=%d)", st, err);
+    return nil;
 }
 
 static void fuxi_aa_signer_sig_for_data(id self, SEL _cmd, NSData *data, void (^completion)(NSData *sig, NSError *err)) {

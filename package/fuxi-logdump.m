@@ -37,7 +37,8 @@ typedef bool (^fx_stream_block)(fx_stream_entry *entry, int error);
 static const char *const kDefaultProcesses[] = {
     "audiomxd", "VirtualAudio", "mediaserverd",
     "hapticd", "mediaplaybackd", "AudioConverterService", "voicememod",
-    "cameracaptured", "Camera", "Files", "Weather", "backboardd",
+    "cameracaptured", "Camera", "Files", "Weather", "weatherd", "backboardd",
+    "AppStore", "appstored", "itunesstored",
     "Journal", "Podcasts", "MobileStore", "Freeform", "Translate",
     "Setup", "budd", "mobileactivationd", "purplebuddy",
     "akd", "Preferences", "accountsd", "appleaccountd",
@@ -120,6 +121,9 @@ static bool noisy(const char *text)
         "Sampling value:", "Flush manager", "personaAttributesForPersonaType",
         "Current reporterIDs", "Destroying reporter", "Stopping reporter",
         "Sending message. { reporterID=",
+        "discoveryManager_updateDiscoveryModeForType", "figXPCConnection_validateReplyType",
+        "com.apple.coremedia.endpointmanager.xpc", "exceeded 60 renewals per 60.0 minutes",
+        "CILoadBinaryArchive Failed loading", "loadArchiveWithURL:",
     };
     for (unsigned i = 0; i < sizeof skip / sizeof skip[0]; ++i) if (strstr(text, skip[i])) return true;
     return false;
@@ -143,6 +147,7 @@ static bool urgent(const char *text)
         "AKAuthentication", "authkit", "fairplay",
         "PencilKit", "InstalledApps", "SettingsHost", "AppSystemSettings",
         "AMSBag", "AMSError", "Journaling", "Moments", "Freeform", "Podcasts", "MobileStore", "Translate",
+        "AppStore", "appstored", "itunesstored", "Weather", "weatherd", "kbsync", "Keybag", "Mescal", "FairPlay",
     };
     for (unsigned i = 0; i < sizeof words / sizeof words[0]; ++i) if (strstr(text, words[i])) return true;
     return false;
