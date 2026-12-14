@@ -476,21 +476,47 @@ static BOOL fuxi_absinthe_relay_reachable(void) {
     struct timespec ts;
     int64_t nowMs = (clock_gettime(CLOCK_MONOTONIC, &ts) == 0)
         ? ((int64_t)ts.tv_sec * 1000LL + ts.tv_nsec / 1000000LL) : 0LL;
-    if (nowMs > 0 && sLastCheckMs > 0 && (nowMs - sLastCheckMs) < 3000LL) {
+    int64_t ttlMs = sLastOk ? 30000LL : 2000LL;
+    if (nowMs > 0 && sLastCheckMs > 0 && (nowMs - sLastCheckMs) < ttlMs) {
         return sLastOk;
     }
     char host[64] = {0};
     uint16_t port = 16969;
     fuxi_load_absinthe_relay(host, sizeof(host), &port);
     int err = 0;
-    int fd = fuxi_connect_timeout(host, port, 400, &err);
-    BOOL ok = (fd >= 0);
-    if (fd >= 0) close(fd);
+    /* fuxi-wifi can lose ~20% of single SYN frames; 2500 ms covers two BSD TCP SYN
+     * retransmits (0s + 1s + 2s) and sends a real GET /healthz so no half-open probe
+     * socket stalls downstream bridges or QEMU slirp. */
+    int fd = fuxi_connect_timeout(host, port, 2500, &err);
+    BOOL ok = NO;
+    if (fd >= 0) {
+        struct timeval tv = {2, 500000};
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+        char req[160];
+        int rl = snprintf(req, sizeof(req),
+                          "GET /healthz HTTP/1.1\r\nHost: %s:%u\r\nConnection: close\r\n\r\n",
+                          host, (unsigned)port);
+        if (send(fd, req, (size_t)rl, 0) > 0) {
+            char buf[256] = {0};
+            ssize_t n = recv(fd, buf, sizeof(buf) - 1, 0);
+            if (n > 0 && (strstr(buf, "200 OK") != NULL || strstr(buf, "\"ok\"") != NULL)) {
+                ok = YES;
+            } else {
+                err = (n < 0) ? errno : EPROTO;
+            }
+        } else {
+            err = errno;
+        }
+        close(fd);
+    }
     sLastCheckMs = nowMs;
     sLastOk = ok;
     if (!ok) {
-        os_log_error(gLog, "FuxiAppleID: absinthe relay probe %{public}s:%u unreachable (errno=%d)",
+        os_log_error(gLog, "FuxiAppleID: absinthe relay /healthz %{public}s:%u unreachable (errno=%d)",
                      host, (unsigned)port, err);
+    } else {
+        os_log_error(gLog, "FuxiAppleID: absinthe relay /healthz %{public}s:%u OK", host, (unsigned)port);
     }
     return ok;
 }
@@ -501,13 +527,18 @@ static NSData *fuxi_relay_absinthe_sign(NSData *payload) {
     uint16_t port = 16969;
     fuxi_load_absinthe_relay(host, sizeof(host), &port);
     int err = 0;
-    int fd = fuxi_connect_timeout(host, port, 600, &err);
+    int fd = fuxi_connect_timeout(host, port, 3000, &err);
+    if (fd < 0 && err == ETIMEDOUT) {
+        os_log_error(gLog, "FuxiAppleID: AAAbsintheSigner relay connect %{public}s:%u timed out, retrying once",
+                     host, (unsigned)port);
+        fd = fuxi_connect_timeout(host, port, 3000, &err);
+    }
     if (fd < 0) {
         os_log_error(gLog, "FuxiAppleID: AAAbsintheSigner relay connect %{public}s:%u failed errno=%d",
                      host, (unsigned)port, err);
         return nil;
     }
-    struct timeval tv = {5, 0};
+    struct timeval tv = {15, 0};
     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
     setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
     char hdr[256];
@@ -800,6 +831,12 @@ static void fuxi_aa_ctx_absinthe_hdrs(id self, SEL _cmd, id data, id flowID,
                 cb(clean.count > 0 ? [clean copy] : nil, nil);
                 return;
             }
+            NSArray *ks = [hdrsIn.allKeys sortedArrayUsingSelector:@selector(compare:)];
+            os_log_error(gLog, "FuxiAppleID: AAURLSessionContext Absinthe hdrs OK keys=%{public}@ err=%{public}@",
+                         [ks componentsJoinedByString:@","], err.description ?: @"(nil)");
+        } else {
+            os_log_error(gLog, "FuxiAppleID: AAURLSessionContext Absinthe hdrs empty err=%{public}@",
+                         err.description ?: @"(nil)");
         }
         cb(hdrsIn, err);
     });

@@ -847,7 +847,7 @@ static void fuxi_deliver_frame(FuxiStreamStorage *st, bool stillOnly, NSDictiona
                 uint64_t n = __atomic_add_fetch(&st->framesSent, 1ULL, __ATOMIC_RELAXED);
                 if (stillOnly || n == 1 || (n % 300ULL) == 0) {
                     fuxi_cam_log("stream(%s) delivered frame #%llu out=%s still=%d",
-                                 st->isFront ? "Front-WHITE" : "Back-BLACK",
+                                 st->isFront ? "Front-WHITE" : "Back-BLUE",
                                  (unsigned long long)n, outID.UTF8String ?: "?", stillOnly ? 1 : 0);
                 }
             }
@@ -881,7 +881,7 @@ static void fuxi_deliver_frame(FuxiStreamStorage *st, bool stillOnly, NSDictiona
                         (void)CMBufferQueueEnqueue(stillQ, sbuf);
                         CFRelease(sbuf);
                         fuxi_cam_log("stream(%s) enqueued still frame into StillImageBufferQueue",
-                                     st->isFront ? "Front-WHITE" : "Back-BLACK");
+                                     st->isFront ? "Front-WHITE" : "Back-BLUE");
                     }
                     CFRelease(fdesc);
                 }
@@ -935,7 +935,7 @@ static void fuxi_stream_finalize(FuxiBaseObjectRef obj) {
 static CFStringRef fuxi_stream_copy_debug(FuxiBaseObjectRef obj) {
     FuxiStreamStorage *st = (FuxiStreamStorage *)gCMBaseObjectGetDerivedStorage(obj);
     return CFStringCreateWithFormat(kCFAllocatorDefault, NULL, CFSTR("<FuxiCaptureStream %p %s>"),
-                                    obj, (st && st->isFront) ? "Front-WHITE" : "Back-BLACK");
+                                    obj, (st && st->isFront) ? "Front-WHITE" : "Back-BLUE");
 }
 
 static NSDictionary *fuxi_default_output_configs(void);
@@ -1407,7 +1407,7 @@ static OSStatus fuxi_stream_set_property(FuxiBaseObjectRef obj, CFStringRef key,
             stillOpts = [(__bridge NSDictionary *)value copy];
         }
         fuxi_cam_log("stream(%s) %s opts=%s",
-                     st->isFront ? "Front-WHITE" : "Back-BLACK",
+                     st->isFront ? "Front-WHITE" : "Back-BLUE",
                      k.UTF8String, stillOpts ? stillOpts.description.UTF8String : "(null)");
     } else if ([k isEqualToString:@"MultipleOutputSupportEnabled"]) {
         if (value && [(__bridge id)value respondsToSelector:@selector(boolValue)]) {
@@ -1503,7 +1503,7 @@ static OSStatus fuxi_stream_start(FuxiBaseObjectRef obj) {
     dispatch_resume(timer);
     os_unfair_lock_unlock(&st->lock);
 
-    fuxi_cam_log("stream(%s) START fps=%.1f", st->isFront ? "Front-WHITE" : "Back-BLACK", fps);
+    fuxi_cam_log("stream(%s) START fps=%.1f", st->isFront ? "Front-WHITE" : "Back-BLUE", fps);
     if (gCMNotifCenter && gCMNotifPost) {
         gCMNotifPost(gCMNotifCenter(), CFSTR("StreamStarted"), obj, NULL);
     }
@@ -1522,7 +1522,7 @@ static OSStatus fuxi_stream_stop(FuxiBaseObjectRef obj) {
 
     if (wasRunning) {
         fuxi_cam_log("stream(%s) STOP frames=%llu",
-                     st->isFront ? "Front-WHITE" : "Back-BLACK",
+                     st->isFront ? "Front-WHITE" : "Back-BLUE",
                      (unsigned long long)__atomic_load_n(&st->framesSent, __ATOMIC_RELAXED));
         if (gCMNotifCenter && gCMNotifPost) {
             gCMNotifPost(gCMNotifCenter(), CFSTR("StreamStopped"), obj, NULL);
@@ -2015,6 +2015,41 @@ static void fuxi_noop_render(id self, SEL _cmd, CMSampleBufferRef sampleBuffer, 
     (void)self; (void)_cmd; (void)sampleBuffer; (void)input;
 }
 
+static IMP gOrigInferencePerform = NULL;
+
+static int fuxi_inference_perform(id self, SEL _cmd, uint64_t connID,
+                                  CMSampleBufferRef inputSB, CMSampleBufferRef attachSB, id skipTypes) {
+    if (self) {
+        Class cls = object_getClass(self);
+        Ivar lockIv = class_getInstanceVariable(cls, "_connectionsLock");
+        Ivar mapIv = class_getInstanceVariable(cls, "_connectionsByIdentifier");
+        if (lockIv && mapIv) {
+            os_unfair_lock_t lock = (os_unfair_lock_t)((char *)(__bridge void *)self + ivar_getOffset(lockIv));
+            id map = *(__unsafe_unretained id *)((char *)(__bridge void *)self + ivar_getOffset(mapIv));
+            id fb = nil;
+            os_unfair_lock_lock(lock);
+            if (map) {
+                id conn = ((id (*)(id, SEL, id))objc_msgSend)(map, sel_registerName("objectForKey:"),
+                                                              (id)(uintptr_t)connID);
+                if (conn) {
+                    fb = ((id (*)(id, SEL))objc_msgSend)(conn, sel_registerName("framebuffer"));
+                }
+            }
+            os_unfair_lock_unlock(lock);
+            if (!fb) {
+                static unsigned sSkipCnt = 0;
+                if (sSkipCnt++ < 8) {
+                    fuxi_cam_log("skipping BWInferenceScheduler performInferences (conn=%llu framebuffer=nil)",
+                                 (unsigned long long)connID);
+                }
+                return 0;
+            }
+        }
+    }
+    return ((int (*)(id, SEL, uint64_t, CMSampleBufferRef, CMSampleBufferRef, id))gOrigInferencePerform)(
+        self, _cmd, connID, inputSB, attachSB, skipTypes);
+}
+
 static void fuxi_register_software_hevc(void) {
     void *codec = dlopen("/System/Library/VideoCodecs/VCPHEVC.videocodec", RTLD_NOW | RTLD_LOCAL);
     void *vt = dlopen("/System/Library/Frameworks/VideoToolbox.framework/VideoToolbox", RTLD_NOW | RTLD_GLOBAL);
@@ -2064,6 +2099,8 @@ static unsigned fuxi_hook_xpc_init_sanitize(Class cls) {
             fuxi_clear_bool_ivar(objRes, "_depthDataDeliveryEnabled");
             fuxi_clear_bool_ivar(objRes, "_portraitAutoSuggestEnabled");
             fuxi_clear_bool_ivar(objRes, "_irisMovieCaptureEnabled");
+            fuxi_clear_bool_ivar(objRes, "_irisFrameHarvestingEnabled");
+            fuxi_clear_bool_ivar(objRes, "_zeroShutterLagEnabled");
             fuxi_clear_bool_ivar(objRes, "_smartStyleRenderingEnabled");
             fuxi_clear_bool_ivar(objRes, "_smartStyleReversibilityEnabled");
             fuxi_clear_bool_ivar(objRes, "_embedsDepthDataInImage");
@@ -2179,6 +2216,16 @@ static void fuxi_hook_m2m_and_graph_diag(void) {
         Method mr = class_getInstanceMethod(smartFrame, renderSel);
         if (mr) { method_setImplementation(mr, (IMP)fuxi_noop_render); b1Hooked++; }
     }
+    Class infSched = objc_getClass("BWInferenceScheduler");
+    if (infSched) {
+        SEL infSel = sel_registerName("performInferencesForConnection:usingInputSampleBuffer:attachingResultsToSampleBuffer:skippingInferencesWithTypes:");
+        Method mi = class_getInstanceMethod(infSched, infSel);
+        if (mi) {
+            gOrigInferencePerform = method_getImplementation(mi);
+            method_setImplementation(mi, (IMP)fuxi_inference_perform);
+            b1Hooked++;
+        }
+    }
     Class matCfg = objc_getClass("BWMattingV2InferenceConfiguration");
     if (matCfg) {
         Method me = class_getInstanceMethod(matCfg, sel_registerName("enabledMattes"));
@@ -2288,6 +2335,33 @@ static void fuxi_disable_smart_style_rendering(void) {
              * leaving shutter button disabled (CaptureUnavailable) while burning ~150 MB RAM. */
             n += fuxi_hook_bool_property(classes[i], "irisMovieCaptureEnabled",
                                          "setIrisMovieCaptureEnabled:");
+            n += fuxi_hook_bool_property(classes[i], "irisFrameHarvestingEnabled",
+                                         "setIrisFrameHarvestingEnabled:");
+            /* Disable SIS (BWSISNode) and HDR/ZSL/SmartFraming/LensSmudge: under Path B1
+             * (stillImageNoiseReductionAndFusionScheme=1), V57AP lacks SIS/TMBNR VideoProcessor
+             * bundles so -[BWSISNode initWithCameraTuningDictionary:sensorIDDictionary:fusionScheme:]
+             * returns nil and -[BWGraph addNode:nil error:] throws NSInvalidArgumentException
+             * ("Can't add a nil node"), crashing cameracaptured with SIGABRT on startup. */
+            n += fuxi_hook_bool_property(classes[i], "stillImageStabilizationSupported",
+                                         "setStillImageStabilizationSupported:");
+            n += fuxi_hook_bool_property(classes[i], "sisSupported",
+                                         "setSisSupported:");
+            n += fuxi_hook_bool_property(classes[i], "hdrSupported",
+                                         "setHdrSupported:");
+            n += fuxi_hook_bool_property(classes[i], "gnrHDRSupported",
+                                         "setGnrHDRSupported:");
+            n += fuxi_hook_bool_property(classes[i], "stillImageGNRHDREnabled",
+                                         "setStillImageGNRHDREnabled:");
+            n += fuxi_hook_bool_property(classes[i], "zeroShutterLagSupported",
+                                         "setZeroShutterLagSupported:");
+            n += fuxi_hook_bool_property(classes[i], "zeroShutterLagEnabled",
+                                         "setZeroShutterLagEnabled:");
+            n += fuxi_hook_bool_property(classes[i], "responsiveShutterSupported",
+                                         "setResponsiveShutterSupported:");
+            n += fuxi_hook_bool_property(classes[i], "smartFramingSupported",
+                                         "setSmartFramingSupported:");
+            n += fuxi_hook_bool_property(classes[i], "lensSmudgeDetectionSupported",
+                                         "setLensSmudgeDetectionSupported:");
             /* Path B1 still capture: clamp stillImageNoiseReductionAndFusionScheme 5 -> 1 (GNR)
              * and qualityPrioritization -> 1 (single-frame speed), and disable SoftISP / DeepFusion /
              * LearnedFusion / LearnedNR / DigitalFlash so BWPhotonicEngineNodeResourceCoordinator
