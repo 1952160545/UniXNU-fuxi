@@ -1832,7 +1832,7 @@ static const FuxiFigCaptureDeviceVTable kFuxiDeviceVTable = {
  * Path B1 runtime hooks (Redwood-aligned, minimal & surgical).
  *
  * V57 CMCapture capability plists (/System/Library/PrivateFrameworks/
- * CMCapture.framework/V57/*.plist) are sanitized at build time by
+ * CMCapture.framework/V57 directories containing plist files) are sanitized at build time by
  * scripts/sanitize-camera-v57.py and union-mounted via bindfs so BOTH
  * Camera.app / AVFoundation clients and cameracaptured agree on capabilities
  * with zero split-brain BWGraph _resolveFormats: (-666) mismatches.
