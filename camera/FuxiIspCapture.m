@@ -1829,114 +1829,25 @@ static const FuxiFigCaptureDeviceVTable kFuxiDeviceVTable = {
 };
 
 /* ============================================================================
- * Smart Style (Photographic Styles) rendering is not supported on this mock ISP.
+ * Path B1 runtime hooks (Redwood-aligned, minimal & surgical).
  *
- * V57 AVCaptureSession.plist advertises SmartStyleRenderingSupported=YES in
- * MultiStream/AVCaptureDeviceFormats/Common, so Camera.app requests
- * smartStyleRenderingEnabled. FigCaptureCameraSourcePipeline (CMCapture 0x1b048c2fc:
- * cfg[0x14c]==1 && cfg[0x20]!=3 -> sub_1b048fe00) then builds BWSmartStyleLearningNode,
- * whose -_initVMRefinerInference needs the OTA-only ANSTKit VMRefiner model and fails
- * (preparationStatus=-31701 -> BWSmartStyleLearningNode.m:476 -12780 -> graph -12786),
- * so the session never starts and Camera.app loops on runtime-error recovery until it
- * aborts. Inside cameracaptured (the only process that loads this plugin) the server-side
- * capture configuration objects answer smartStyle*Enabled = NO, which is the graph an
- * iPhone without Photographic Styles builds.
+ * V57 CMCapture capability plists (/System/Library/PrivateFrameworks/
+ * CMCapture.framework/V57/*.plist) are sanitized at build time by
+ * scripts/sanitize-camera-v57.py and union-mounted via bindfs so BOTH
+ * Camera.app / AVFoundation clients and cameracaptured agree on capabilities
+ * with zero split-brain BWGraph _resolveFormats: (-666) mismatches.
+ *
+ * Only hardware-absent runtime bridges remain here:
+ *   1. FigM2MController scaling bounds (no AppleM2ScalerCSCDriver kext).
+ *   2. BWGNRNode/BWHDRNode/BWSISNode super-only prepare + passthrough render
+ *      (legacy GNR/HDR/SIS VideoProcessor Metal bundles absent on V57).
+ *   3. BWSmartFramingPerceptionSinkNode noop + BWInferenceScheduler nil-fb guard
+ *      (safety net against ANE nil-framebuffer SIGSEGV).
+ *   4. FigCaptureStillImageSettings qualityPrioritization -> 1 (single-frame),
+ *      FigAudioCaptureConnectionConfiguration audioCaptureMode -> 1 (Stereo),
+ *      VCPHEVC software HEVC ('hvc1') registration.
+ *   5. Read-only BWNodeConnection / BWGraph failure diagnostics.
  * ============================================================================ */
-static BOOL fuxi_smart_style_off_getter(id self, SEL _cmd) {
-    (void)self; (void)_cmd;
-    return NO;
-}
-
-static unsigned fuxi_hook_bool_property(Class cls, const char *getterName, const char *setterName) {
-    unsigned hooked = 0;
-    Method getter = class_getInstanceMethod(cls, sel_registerName(getterName));
-    if (getter && class_getInstanceMethod(class_getSuperclass(cls), sel_registerName(getterName)) != getter) {
-        const char *types = method_getTypeEncoding(getter);
-        if (types && (types[0] == 'B' || types[0] == 'c') && method_getNumberOfArguments(getter) == 2) {
-            method_setImplementation(getter, (IMP)fuxi_smart_style_off_getter);
-            hooked++;
-        }
-    }
-    Method setter = class_getInstanceMethod(cls, sel_registerName(setterName));
-    if (setter && class_getInstanceMethod(class_getSuperclass(cls), sel_registerName(setterName)) != setter &&
-        method_getNumberOfArguments(setter) == 3) {
-        typedef void (*FuxiBoolSetter)(id, SEL, BOOL);
-        FuxiBoolSetter original = (FuxiBoolSetter)method_getImplementation(setter);
-        SEL setterSel = method_getName(setter);
-        IMP replacement = imp_implementationWithBlock(^(id obj, BOOL value) {
-            (void)value;
-            original(obj, setterSel, NO);
-        });
-        method_setImplementation(setter, replacement);
-        hooked++;
-    }
-    return hooked;
-}
-
-static id fuxi_nil_obj_getter(id self, SEL _cmd) {
-    (void)self; (void)_cmd;
-    return nil;
-}
-
-static unsigned fuxi_hook_nil_obj_property(Class cls, const char *getterName, const char *setterName) {
-    unsigned hooked = 0;
-    Method getter = class_getInstanceMethod(cls, sel_registerName(getterName));
-    if (getter && class_getInstanceMethod(class_getSuperclass(cls), sel_registerName(getterName)) != getter) {
-        const char *types = method_getTypeEncoding(getter);
-        if (types && types[0] == '@' && method_getNumberOfArguments(getter) == 2) {
-            method_setImplementation(getter, (IMP)fuxi_nil_obj_getter);
-            hooked++;
-        }
-    }
-    Method setter = class_getInstanceMethod(cls, sel_registerName(setterName));
-    if (setter && class_getInstanceMethod(class_getSuperclass(cls), sel_registerName(setterName)) != setter &&
-        method_getNumberOfArguments(setter) == 3) {
-        typedef void (*FuxiObjSetter)(id, SEL, id);
-        FuxiObjSetter original = (FuxiObjSetter)method_getImplementation(setter);
-        SEL setterSel = method_getName(setter);
-        IMP replacement = imp_implementationWithBlock(^(id obj, id value) {
-            (void)value;
-            original(obj, setterSel, nil);
-        });
-        method_setImplementation(setter, replacement);
-        hooked++;
-    }
-    return hooked;
-}
-
-static id fuxi_empty_array_getter(id self, SEL _cmd) {
-    (void)self; (void)_cmd;
-    return @[];
-}
-
-static unsigned fuxi_hook_empty_array_property(Class cls, const char *getterName, const char *setterName) {
-    unsigned hooked = 0;
-    Method getter = class_getInstanceMethod(cls, sel_registerName(getterName));
-    if (getter && class_getInstanceMethod(class_getSuperclass(cls), sel_registerName(getterName)) != getter) {
-        const char *types = method_getTypeEncoding(getter);
-        if (types && types[0] == '@' && method_getNumberOfArguments(getter) == 2) {
-            method_setImplementation(getter, (IMP)fuxi_empty_array_getter);
-            hooked++;
-        }
-    }
-    if (setterName) {
-        Method setter = class_getInstanceMethod(cls, sel_registerName(setterName));
-        if (setter && class_getInstanceMethod(class_getSuperclass(cls), sel_registerName(setterName)) != setter &&
-            method_getNumberOfArguments(setter) == 3) {
-            typedef void (*FuxiObjSetter)(id, SEL, id);
-            FuxiObjSetter original = (FuxiObjSetter)method_getImplementation(setter);
-            SEL setterSel = method_getName(setter);
-            IMP replacement = imp_implementationWithBlock(^(id obj, id value) {
-                (void)value;
-                original(obj, setterSel, @[]);
-            });
-            method_setImplementation(setter, replacement);
-            hooked++;
-        }
-    }
-    return hooked;
-}
-
 static unsigned fuxi_zero_uint_getter(id self, SEL _cmd) {
     (void)self; (void)_cmd;
     return 0u;
@@ -2094,53 +2005,6 @@ static void fuxi_register_software_hevc(void) {
     }
 }
 
-static void fuxi_clear_bool_ivar(id obj, const char *ivarName) {
-    if (!obj || !ivarName) return;
-    Ivar iv = class_getInstanceVariable(object_getClass(obj), ivarName);
-    if (!iv) return;
-    const char *enc = ivar_getTypeEncoding(iv);
-    if (enc && (enc[0] == 'B' || enc[0] == 'c')) {
-        *((uint8_t *)((__bridge void *)obj) + ivar_getOffset(iv)) = 0;
-    }
-}
-
-static unsigned fuxi_hook_xpc_init_sanitize(Class cls) {
-    SEL sel = sel_registerName("initWithXPCEncoding:");
-    Method m = class_getInstanceMethod(cls, sel);
-    if (!m || class_getInstanceMethod(class_getSuperclass(cls), sel) == m) return 0;
-    typedef void *(*FuxiXpcInit)(void *, SEL, void *);
-    FuxiXpcInit original = (FuxiXpcInit)method_getImplementation(m);
-    IMP replacement = imp_implementationWithBlock(^void *(void *obj, void *xpc) {
-        void *res = original(obj, sel, xpc);
-        if (res) {
-            id objRes = (__bridge id)res;
-            fuxi_clear_bool_ivar(objRes, "_depthDataDeliveryEnabled");
-            fuxi_clear_bool_ivar(objRes, "_portraitAutoSuggestEnabled");
-            fuxi_clear_bool_ivar(objRes, "_irisMovieCaptureEnabled");
-            fuxi_clear_bool_ivar(objRes, "_irisFrameHarvestingEnabled");
-            fuxi_clear_bool_ivar(objRes, "_zeroShutterLagEnabled");
-            fuxi_clear_bool_ivar(objRes, "_smartStyleRenderingEnabled");
-            fuxi_clear_bool_ivar(objRes, "_smartStyleReversibilityEnabled");
-            fuxi_clear_bool_ivar(objRes, "_embedsDepthDataInImage");
-            fuxi_clear_bool_ivar(objRes, "_portraitEffectsMatteDeliveryEnabled");
-            fuxi_clear_bool_ivar(objRes, "_embedsPortraitEffectsMatteInImage");
-            fuxi_clear_bool_ivar(objRes, "_embedsSemanticSegmentationMattesInImage");
-            fuxi_clear_bool_ivar(objRes, "_semanticSegmentationMatteDeliveryEnabled");
-            SEL setDepthFmt = sel_registerName("setDepthDataFormat:");
-            if ([objRes respondsToSelector:setDepthFmt]) {
-                ((void (*)(id, SEL, id))objc_msgSend)(objRes, setDepthFmt, nil);
-            }
-            SEL setMatteUrns = sel_registerName("setEnabledSemanticSegmentationMatteURNs:");
-            if ([objRes respondsToSelector:setMatteUrns]) {
-                ((void (*)(id, SEL, id))objc_msgSend)(objRes, setMatteUrns, @[]);
-            }
-        }
-        return res;
-    });
-    method_setImplementation(m, replacement);
-    return 1;
-}
-
 typedef struct {
     double width;
     double height;
@@ -2178,254 +2042,172 @@ static void fuxi_uncaught_exception_handler(NSException *ex) {
                  top.UTF8String ?: "?");
 }
 
-static void fuxi_hook_m2m_and_graph_diag(void) {
-    NSSetUncaughtExceptionHandler(&fuxi_uncaught_exception_handler);
-
-    /* Without Apple's hardware AppleM2ScalerCSCDriver, +[FigM2MController queryCapabilities]
-     * leaves maxUpscale/maxDownscale as {0, 0}, causing BWPixelTransferNode.m:1788
-     * ("supportedScalingConfiguration") to drop EVERY single preview frame before
-     * VTPixelTransferSessionTransferImage ever runs. Supply standard [1/16, 16] bounds so
-     * BWPixelTransferNode proceeds to VideoToolbox software/Metal transfer. */
-    Class m2m = objc_getClass("FigM2MController");
-    if (m2m) {
-        unsigned hooked = 0;
-        Method mUp = class_getClassMethod(m2m, sel_registerName("maxUpscale"));
-        if (mUp) { method_setImplementation(mUp, (IMP)fuxi_m2m_max_upscale); hooked++; }
-        Method mDn = class_getClassMethod(m2m, sel_registerName("maxDownscale"));
-        if (mDn) { method_setImplementation(mDn, (IMP)fuxi_m2m_max_downscale); hooked++; }
-        const char *dimSels[] = { "minSourceWidth", "minSourceHeight", "minDestinationWidth", "minDestinationHeight" };
-        for (size_t i = 0; i < sizeof(dimSels) / sizeof(dimSels[0]); ++i) {
-            Method md = class_getClassMethod(m2m, sel_registerName(dimSels[i]));
-            if (md) { method_setImplementation(md, (IMP)fuxi_m2m_min_dim); hooked++; }
-        }
-        fuxi_cam_log("FigM2MController scaling bounds hooked (%u methods: upscale=16 downscale=0.0625 minDim=16)", hooked);
-    } else {
-        fuxi_cam_log("FigM2MController class not loaded yet");
-    }
-
-    Class fmtCls = objc_getClass("FigCaptureSourceVideoFormat");
-    if (fmtCls) {
-        Method mSoft = class_getInstanceMethod(fmtCls, sel_registerName("configureForSoftISPSupport"));
-        if (mSoft) {
-            method_setImplementation(mSoft, (IMP)fuxi_noop_void);
-            fuxi_cam_log("disabled -[FigCaptureSourceVideoFormat configureForSoftISPSupport]");
-        }
-    }
-
-    /* Path B1 (Redwood-aligned): neutralize legacy GNR/HDR/SIS VideoProcessor Metal bundles
-     * so still photos pass straight through to BWPhotoEncoderNode without Apple H13/H17 Metal
-     * shaders, and neutralize ANE-dependent BWSmartFramingPerceptionSinkNode on Front switch. */
-    const char *passthroughNodes[] = { "BWGNRNode", "BWHDRNode", "BWSISNode" };
-    SEL prepSel = sel_registerName("prepareForCurrentConfigurationToBecomeLive");
-    SEL renderSel = sel_registerName("renderSampleBuffer:forInput:");
-    unsigned b1Hooked = 0;
-    for (size_t i = 0; i < sizeof(passthroughNodes) / sizeof(passthroughNodes[0]); ++i) {
-        Class nc = objc_getClass(passthroughNodes[i]);
-        if (!nc) continue;
-        Method mp = class_getInstanceMethod(nc, prepSel);
-        if (mp) { method_setImplementation(mp, (IMP)fuxi_sbp_node_prepare); b1Hooked++; }
-        Method mr = class_getInstanceMethod(nc, renderSel);
-        if (mr) { method_setImplementation(mr, (IMP)fuxi_sbp_node_render); b1Hooked++; }
-    }
-    Class smartFrame = objc_getClass("BWSmartFramingPerceptionSinkNode");
-    if (smartFrame) {
-        Method mp = class_getInstanceMethod(smartFrame, prepSel);
-        if (mp) { method_setImplementation(mp, (IMP)fuxi_sbp_node_prepare); b1Hooked++; }
-        Method mr = class_getInstanceMethod(smartFrame, renderSel);
-        if (mr) { method_setImplementation(mr, (IMP)fuxi_noop_render); b1Hooked++; }
-    }
-    Class infSched = objc_getClass("BWInferenceScheduler");
-    if (infSched) {
-        SEL infSel = sel_registerName("performInferencesForConnection:usingInputSampleBuffer:attachingResultsToSampleBuffer:skippingInferencesWithTypes:");
-        Method mi = class_getInstanceMethod(infSched, infSel);
-        if (mi) {
-            gOrigInferencePerform = method_getImplementation(mi);
-            method_setImplementation(mi, (IMP)fuxi_inference_perform);
-            b1Hooked++;
-        }
-    }
-    Class matCfg = objc_getClass("BWMattingV2InferenceConfiguration");
-    if (matCfg) {
-        Method me = class_getInstanceMethod(matCfg, sel_registerName("enabledMattes"));
-        if (me) { method_setImplementation(me, (IMP)fuxi_zero_uint_getter); b1Hooked++; }
-    }
-    Class camParams = objc_getClass("FigCaptureCameraParameters");
-    if (camParams) {
-        SEL schemeSel = sel_registerName("stillImageNoiseReductionAndFusionSchemeForPortType:sensorIDString:");
-        Method ms = class_getInstanceMethod(camParams, schemeSel);
-        if (ms) {
-            typedef int (*FuxiSchemeFn)(id, SEL, id, id);
-            FuxiSchemeFn origScheme = (FuxiSchemeFn)method_getImplementation(ms);
-            IMP wrappedScheme = imp_implementationWithBlock(^int(id obj, id portType, id sensorID) {
-                int v = origScheme(obj, schemeSel, portType, sensorID);
-                return (v > 1) ? 1 : v;
-            });
-            method_setImplementation(ms, wrappedScheme);
-            b1Hooked++;
-        }
-    }
-    fuxi_cam_log("Path B1 still/matting/smart-framing hooks installed (%u methods)", b1Hooked);
-    fuxi_register_software_hevc();
-
-    Class bwGraph = objc_getClass("BWGraph");
-    if (bwGraph) {
-        SEL commitSel = sel_registerName("commitConfigurationWithID:error:");
-        Method mc = class_getInstanceMethod(bwGraph, commitSel);
-        if (mc) {
-            typedef BOOL (*FuxiCommitFn)(id, SEL, int64_t, NSError * __autoreleasing *);
-            FuxiCommitFn origCommit = (FuxiCommitFn)method_getImplementation(mc);
-            IMP wrapped = imp_implementationWithBlock(^BOOL(id graphObj, int64_t cfgID, NSError * __autoreleasing *errOut) {
-                @try {
-                    return origCommit(graphObj, commitSel, cfgID, errOut);
-                } @catch (NSException *ex) {
-                    NSArray<NSString *> *syms = ex.callStackSymbols;
-                    NSString *top = (syms.count > 0)
-                        ? [[syms subarrayWithRange:NSMakeRange(0, syms.count < 8 ? syms.count : 8)] componentsJoinedByString:@" | "]
-                        : @"-";
-                    fuxi_cam_log("BWGraph commitConfigurationWithID:%lld EXC name=%s reason=%s",
-                                 (long long)cfgID,
-                                 ex.name.UTF8String ?: "?",
-                                 ex.reason.UTF8String ?: "?");
-                    fuxi_cam_log("BWGraph EXC stack=%s", top.UTF8String ?: "?");
-                    @throw;
-                }
-            });
-            method_setImplementation(mc, wrapped);
-        }
-    }
-}
-
-static void fuxi_disable_smart_style_rendering(void) {
+static void fuxi_install_path_b1_hooks(void) {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
-        fuxi_hook_m2m_and_graph_diag();
-        unsigned classCount = 0, hooked = 0, touched = 0;
-        Class __unsafe_unretained *classes = objc_copyClassList(&classCount);
-        for (unsigned i = 0; classes && i < classCount; i++) {
-            const char *name = class_getName(classes[i]);
-            if (!name || !(strncmp(name, "FigCapture", 10) == 0 || strncmp(name, "FigVideoCapture", 15) == 0 ||
-                           strncmp(name, "BW", 2) == 0 || strncmp(name, "CMCapture", 9) == 0)) {
-                continue;
+        NSSetUncaughtExceptionHandler(&fuxi_uncaught_exception_handler);
+
+        /* Without Apple's hardware AppleM2ScalerCSCDriver, +[FigM2MController queryCapabilities]
+         * leaves maxUpscale/maxDownscale as {0, 0}, causing BWPixelTransferNode.m:1788
+         * ("supportedScalingConfiguration") to drop EVERY single preview frame before
+         * VTPixelTransferSessionTransferImage ever runs. Supply standard [1/16, 16] bounds so
+         * BWPixelTransferNode proceeds to VideoToolbox software/Metal transfer. */
+        Class m2m = objc_getClass("FigM2MController");
+        if (m2m) {
+            unsigned hooked = 0;
+            Method mUp = class_getClassMethod(m2m, sel_registerName("maxUpscale"));
+            if (mUp) { method_setImplementation(mUp, (IMP)fuxi_m2m_max_upscale); hooked++; }
+            Method mDn = class_getClassMethod(m2m, sel_registerName("maxDownscale"));
+            if (mDn) { method_setImplementation(mDn, (IMP)fuxi_m2m_max_downscale); hooked++; }
+            const char *dimSels[] = { "minSourceWidth", "minSourceHeight", "minDestinationWidth", "minDestinationHeight" };
+            for (size_t i = 0; i < sizeof(dimSels) / sizeof(dimSels[0]); ++i) {
+                Method md = class_getClassMethod(m2m, sel_registerName(dimSels[i]));
+                if (md) { method_setImplementation(md, (IMP)fuxi_m2m_min_dim); hooked++; }
             }
-            unsigned n = fuxi_hook_bool_property(classes[i], "smartStyleRenderingEnabled",
-                                                 "setSmartStyleRenderingEnabled:");
-            n += fuxi_hook_bool_property(classes[i], "smartStyleReversibilityEnabled",
-                                         "setSmartStyleReversibilityEnabled:");
-            /* Disable monocular video depth preview & Front depth delivery (Depth:1 hdis/0x0):
-             * without OTA AppleDepth MLModel or hardware depth sensor, BWGraph _resolveFormats:
-             * throws an uncaught NSException on Front switch when _depthDataDeliveryEnabled /
-             * _depthDataFormat is populated directly by FigCaptureSourceConfiguration initWithXPCEncoding:. */
-            n += fuxi_hook_bool_property(classes[i], "depthDataDeliveryEnabled",
-                                         "setDepthDataDeliveryEnabled:");
-            n += fuxi_hook_bool_property(classes[i], "portraitAutoSuggestEnabled",
-                                         "setPortraitAutoSuggestEnabled:");
-            n += fuxi_hook_bool_property(classes[i], "embedsDepthDataInImage",
-                                         "setEmbedsDepthDataInImage:");
-            n += fuxi_hook_nil_obj_property(classes[i], "depthDataFormat",
-                                            "setDepthDataFormat:");
-            /* Disable semantic segmentation & portrait effects mattes: without OTA AppleDepth /
-             * ANE matting models, BWFunnelNode 'Matting Funnel' throws NSInternalInconsistencyException
-             * ("Passthrough outputs are supposed to have a non-nil format ... PersonSemanticsGlasses")
-             * on Front camera switch and crashes cameracaptured. */
-            n += fuxi_hook_empty_array_property(classes[i], "enabledSemanticSegmentationMatteURNs",
-                                                "setEnabledSemanticSegmentationMatteURNs:");
-            n += fuxi_hook_empty_array_property(classes[i], "supportedSemanticSegmentationMatteURNs",
-                                                "setSupportedSemanticSegmentationMatteURNs:");
-            n += fuxi_hook_bool_property(classes[i], "portraitEffectsMatteDeliveryEnabled",
-                                         "setPortraitEffectsMatteDeliveryEnabled:");
-            n += fuxi_hook_bool_property(classes[i], "embedsPortraitEffectsMatteInImage",
-                                         "setEmbedsPortraitEffectsMatteInImage:");
-            n += fuxi_hook_bool_property(classes[i], "embedsSemanticSegmentationMattesInImage",
-                                         "setEmbedsSemanticSegmentationMattesInImage:");
-            n += fuxi_hook_bool_property(classes[i], "semanticSegmentationMatteDeliveryEnabled",
-                                         "setSemanticSegmentationMatteDeliveryEnabled:");
-            n += fuxi_hook_bool_property(classes[i], "portraitEffectsMatteSupported",
-                                         "setPortraitEffectsMatteSupported:");
-            n += fuxi_hook_bool_property(classes[i], "semanticSegmentationMattesSupported",
-                                         "setSemanticSegmentationMattesSupported:");
-            n += fuxi_hook_bool_property(classes[i], "personSegmentationEnabled",
-                                         "setPersonSegmentationEnabled:");
-            n += fuxi_hook_bool_property(classes[i], "humanSegmentationEnabled",
-                                         "setHumanSegmentationEnabled:");
-            /* Disable Live Photo (Iris) movie ring buffer (BWIrisStagingNode): without AppleAVE
-             * hardware video encoding, BWIrisStagingNode times out after 2.0s in
-             * waitUntilReadyToReceiveRequestsWithTimeout:, blocking StillImageCaptureNow and
-             * leaving shutter button disabled (CaptureUnavailable) while burning ~150 MB RAM. */
-            n += fuxi_hook_bool_property(classes[i], "irisMovieCaptureEnabled",
-                                         "setIrisMovieCaptureEnabled:");
-            n += fuxi_hook_bool_property(classes[i], "irisFrameHarvestingEnabled",
-                                         "setIrisFrameHarvestingEnabled:");
-            /* Disable SIS (BWSISNode) and HDR/ZSL/SmartFraming/LensSmudge: under Path B1
-             * (stillImageNoiseReductionAndFusionScheme=1), V57AP lacks SIS/TMBNR VideoProcessor
-             * bundles so -[BWSISNode initWithCameraTuningDictionary:sensorIDDictionary:fusionScheme:]
-             * returns nil and -[BWGraph addNode:nil error:] throws NSInvalidArgumentException
-             * ("Can't add a nil node"), crashing cameracaptured with SIGABRT on startup. */
-            n += fuxi_hook_bool_property(classes[i], "stillImageStabilizationSupported",
-                                         "setStillImageStabilizationSupported:");
-            n += fuxi_hook_bool_property(classes[i], "sisSupported",
-                                         "setSisSupported:");
-            n += fuxi_hook_bool_property(classes[i], "hdrSupported",
-                                         "setHdrSupported:");
-            n += fuxi_hook_bool_property(classes[i], "gnrHDRSupported",
-                                         "setGnrHDRSupported:");
-            n += fuxi_hook_bool_property(classes[i], "stillImageGNRHDREnabled",
-                                         "setStillImageGNRHDREnabled:");
-            n += fuxi_hook_bool_property(classes[i], "zeroShutterLagSupported",
-                                         "setZeroShutterLagSupported:");
-            n += fuxi_hook_bool_property(classes[i], "zeroShutterLagEnabled",
-                                         "setZeroShutterLagEnabled:");
-            n += fuxi_hook_bool_property(classes[i], "responsiveShutterSupported",
-                                         "setResponsiveShutterSupported:");
-            n += fuxi_hook_bool_property(classes[i], "smartFramingSupported",
-                                         "setSmartFramingSupported:");
-            n += fuxi_hook_bool_property(classes[i], "lensSmudgeDetectionSupported",
-                                         "setLensSmudgeDetectionSupported:");
-            /* Path B1 still capture: clamp stillImageNoiseReductionAndFusionScheme 5 -> 1 (GNR)
-             * and qualityPrioritization -> 1 (single-frame speed), and disable SoftISP / DeepFusion /
-             * LearnedFusion / LearnedNR / DigitalFlash so BWPhotonicEngineNodeResourceCoordinator
-             * does not fail (-16808) trying to compile Apple-GPU-only shaders or create hardware M2M. */
-            n += fuxi_hook_clamp_int_property(classes[i], "stillImageNoiseReductionAndFusionScheme",
-                                              "setStillImageNoiseReductionAndFusionScheme:", 1);
-            n += fuxi_hook_clamp_int_property(classes[i], "noiseReductionAndFusionScheme",
-                                              "setNoiseReductionAndFusionScheme:", 1);
-            if (strcmp(name, "FigCaptureStillImageSettings") == 0) {
-                n += fuxi_hook_clamp_int_property(classes[i], "qualityPrioritization",
-                                                  "setQualityPrioritization:", 1);
-            }
-            n += fuxi_hook_bool_property(classes[i], "softISPSupported",
-                                         "setSoftISPSupported:");
-            n += fuxi_hook_bool_property(classes[i], "deepFusionSupported",
-                                         "setDeepFusionSupported:");
-            n += fuxi_hook_bool_property(classes[i], "deepFusionEnabled",
-                                         "setDeepFusionEnabled:");
-            n += fuxi_hook_bool_property(classes[i], "learnedFusionSupported",
-                                         "setLearnedFusionSupported:");
-            n += fuxi_hook_bool_property(classes[i], "learnedFusionEnabled",
-                                         "setLearnedFusionEnabled:");
-            n += fuxi_hook_bool_property(classes[i], "learnedNRSupported",
-                                         "setLearnedNRSupported:");
-            n += fuxi_hook_bool_property(classes[i], "learnedNREnabled",
-                                         "setLearnedNREnabled:");
-            n += fuxi_hook_bool_property(classes[i], "digitalFlashSupported",
-                                         "setDigitalFlashSupported:");
-            n += fuxi_hook_bool_property(classes[i], "softwareFlashRenderingSupported",
-                                         "setSoftwareFlashRenderingSupported:");
-            n += fuxi_hook_bool_property(classes[i], "deferredProcessingSupported",
-                                         "setDeferredProcessingSupported:");
-            if (strcmp(name, "FigCaptureSourceConfiguration") == 0 ||
-                strcmp(name, "FigCaptureVideoPreviewSinkConfiguration") == 0 ||
-                strcmp(name, "FigCaptureIrisSinkConfiguration") == 0 ||
-                strcmp(name, "FigCaptureStillImageSinkConfiguration") == 0 ||
-                strcmp(name, "FigCaptureStillImageSettings") == 0) {
-                n += fuxi_hook_xpc_init_sanitize(classes[i]);
-            }
-            if (n) {
-                hooked += n;
-                if (touched++ < 24) fuxi_cam_log("smart-style/depth/iris off: %s (%u methods)", name, n);
+            fuxi_cam_log("FigM2MController scaling bounds hooked (%u methods: upscale=16 downscale=0.0625 minDim=16)", hooked);
+        }
+
+        Class fmtCls = objc_getClass("FigCaptureSourceVideoFormat");
+        if (fmtCls) {
+            Method mSoft = class_getInstanceMethod(fmtCls, sel_registerName("configureForSoftISPSupport"));
+            if (mSoft) {
+                method_setImplementation(mSoft, (IMP)fuxi_noop_void);
             }
         }
-        free(classes);
-        fuxi_cam_log("smart-style/depth/iris off: %u methods in %u classes (scanned %u)", hooked, touched, classCount);
+
+        /* Path B1 (Redwood-aligned): neutralize legacy GNR/HDR/SIS VideoProcessor Metal bundles
+         * so still photos pass straight through to BWPhotoEncoderNode without Apple H13/H17 Metal
+         * shaders, and guard ANE-dependent BWSmartFramingPerceptionSinkNode / BWInferenceScheduler. */
+        const char *passthroughNodes[] = { "BWGNRNode", "BWHDRNode", "BWSISNode" };
+        SEL prepSel = sel_registerName("prepareForCurrentConfigurationToBecomeLive");
+        SEL renderSel = sel_registerName("renderSampleBuffer:forInput:");
+        unsigned b1Hooked = 0;
+        for (size_t i = 0; i < sizeof(passthroughNodes) / sizeof(passthroughNodes[0]); ++i) {
+            Class nc = objc_getClass(passthroughNodes[i]);
+            if (!nc) continue;
+            Method mp = class_getInstanceMethod(nc, prepSel);
+            if (mp) { method_setImplementation(mp, (IMP)fuxi_sbp_node_prepare); b1Hooked++; }
+            Method mr = class_getInstanceMethod(nc, renderSel);
+            if (mr) { method_setImplementation(mr, (IMP)fuxi_sbp_node_render); b1Hooked++; }
+        }
+        Class smartFrame = objc_getClass("BWSmartFramingPerceptionSinkNode");
+        if (smartFrame) {
+            Method mp = class_getInstanceMethod(smartFrame, prepSel);
+            if (mp) { method_setImplementation(mp, (IMP)fuxi_sbp_node_prepare); b1Hooked++; }
+            Method mr = class_getInstanceMethod(smartFrame, renderSel);
+            if (mr) { method_setImplementation(mr, (IMP)fuxi_noop_render); b1Hooked++; }
+        }
+        Class infSched = objc_getClass("BWInferenceScheduler");
+        if (infSched) {
+            SEL infSel = sel_registerName("performInferencesForConnection:usingInputSampleBuffer:attachingResultsToSampleBuffer:skippingInferencesWithTypes:");
+            Method mi = class_getInstanceMethod(infSched, infSel);
+            if (mi) {
+                gOrigInferencePerform = method_getImplementation(mi);
+                method_setImplementation(mi, (IMP)fuxi_inference_perform);
+                b1Hooked++;
+            }
+        }
+        Class matCfg = objc_getClass("BWMattingV2InferenceConfiguration");
+        if (matCfg) {
+            Method me = class_getInstanceMethod(matCfg, sel_registerName("enabledMattes"));
+            if (me) { method_setImplementation(me, (IMP)fuxi_zero_uint_getter); b1Hooked++; }
+        }
+        Class camParams = objc_getClass("FigCaptureCameraParameters");
+        if (camParams) {
+            SEL schemeSel = sel_registerName("stillImageNoiseReductionAndFusionSchemeForPortType:sensorIDString:");
+            Method ms = class_getInstanceMethod(camParams, schemeSel);
+            if (ms) {
+                typedef int (*FuxiSchemeFn)(id, SEL, id, id);
+                FuxiSchemeFn origScheme = (FuxiSchemeFn)method_getImplementation(ms);
+                IMP wrappedScheme = imp_implementationWithBlock(^int(id obj, id portType, id sensorID) {
+                    int v = origScheme(obj, schemeSel, portType, sensorID);
+                    return (v > 1) ? 1 : v;
+                });
+                method_setImplementation(ms, wrappedScheme);
+                b1Hooked++;
+            }
+        }
+        Class stillSettings = objc_getClass("FigCaptureStillImageSettings");
+        if (stillSettings) {
+            b1Hooked += fuxi_hook_clamp_int_property(stillSettings, "qualityPrioritization",
+                                                     "setQualityPrioritization:", 1);
+        }
+        Class audioCfg = objc_getClass("FigAudioCaptureConnectionConfiguration");
+        if (audioCfg) {
+            b1Hooked += fuxi_hook_clamp_int_property(audioCfg, "audioCaptureMode",
+                                                     "setAudioCaptureMode:", 1);
+        }
+        fuxi_cam_log("Path B1 runtime hooks installed (%u methods; V57 plists sanitized via bindfs)", b1Hooked);
+        fuxi_register_software_hevc();
+
+        /* Read-only BWNodeConnection & BWGraph failure diagnostics (zero mutation). */
+        Class nodeConn = objc_getClass("BWNodeConnection");
+        if (nodeConn) {
+            SEL resSel = sel_registerName("resolveCommonBufferFormat");
+            Method mr = class_getInstanceMethod(nodeConn, resSel);
+            if (mr) {
+                typedef BOOL (*FuxiResolveFn)(id, SEL);
+                FuxiResolveFn origResolve = (FuxiResolveFn)method_getImplementation(mr);
+                IMP wrappedRes = imp_implementationWithBlock(^BOOL(id connObj) {
+                    BOOL ok = origResolve(connObj, resSel);
+                    if (!ok) {
+                        static unsigned sFailCnt = 0;
+                        if (sFailCnt++ < 16) {
+                            id outObj = ((id (*)(id, SEL))objc_msgSend)(connObj, sel_registerName("output"));
+                            id inObj = ((id (*)(id, SEL))objc_msgSend)(connObj, sel_registerName("input"));
+                            id outNode = outObj ? ((id (*)(id, SEL))objc_msgSend)(outObj, sel_registerName("node")) : nil;
+                            id inNode = inObj ? ((id (*)(id, SEL))objc_msgSend)(inObj, sel_registerName("node")) : nil;
+                            id outReq = outObj ? ((id (*)(id, SEL))objc_msgSend)(outObj, sel_registerName("formatRequirements")) : nil;
+                            id inReq = inObj ? ((id (*)(id, SEL))objc_msgSend)(inObj, sel_registerName("formatRequirements")) : nil;
+                            fuxi_cam_log("BWNodeConnection resolveCommonBufferFormat FAILED: %s -> %s | outReq=%s | inReq=%s",
+                                         outNode ? object_getClassName(outNode) : "nil",
+                                         inNode ? object_getClassName(inNode) : "nil",
+                                         outReq ? ([outReq description].UTF8String ?: "nil") : "nil",
+                                         inReq ? ([inReq description].UTF8String ?: "nil") : "nil");
+                        }
+                    }
+                    return ok;
+                });
+                method_setImplementation(mr, wrappedRes);
+            }
+        }
+        Class bwGraph = objc_getClass("BWGraph");
+        if (bwGraph) {
+            SEL commitSel = sel_registerName("commitConfigurationWithID:error:");
+            Method mc = class_getInstanceMethod(bwGraph, commitSel);
+            if (mc) {
+                typedef BOOL (*FuxiCommitFn)(id, SEL, int64_t, NSError * __autoreleasing *);
+                FuxiCommitFn origCommit = (FuxiCommitFn)method_getImplementation(mc);
+                IMP wrapped = imp_implementationWithBlock(^BOOL(id graphObj, int64_t cfgID, NSError * __autoreleasing *errOut) {
+                    @try {
+                        BOOL ok = origCommit(graphObj, commitSel, cfgID, errOut);
+                        if (!ok) {
+                            static unsigned sCommitFail = 0;
+                            if (sCommitFail++ < 16) {
+                                NSError *e = errOut ? *errOut : nil;
+                                fuxi_cam_log("BWGraph commitConfigurationWithID:%lld FAILED err=%ld %s",
+                                             (long long)cfgID,
+                                             e ? (long)e.code : 0L,
+                                             e ? (e.description.UTF8String ?: "nil") : "nil");
+                            }
+                        }
+                        return ok;
+                    } @catch (NSException *ex) {
+                        NSArray<NSString *> *syms = ex.callStackSymbols;
+                        NSString *top = (syms.count > 0)
+                            ? [[syms subarrayWithRange:NSMakeRange(0, syms.count < 8 ? syms.count : 8)] componentsJoinedByString:@" | "]
+                            : @"-";
+                        fuxi_cam_log("BWGraph commitConfigurationWithID:%lld EXC name=%s reason=%s",
+                                     (long long)cfgID,
+                                     ex.name.UTF8String ?: "?",
+                                     ex.reason.UTF8String ?: "?");
+                        fuxi_cam_log("BWGraph EXC stack=%s", top.UTF8String ?: "?");
+                        @throw;
+                    }
+                });
+                method_setImplementation(mc, wrapped);
+            }
+        }
     });
 }
 
@@ -2438,7 +2220,7 @@ OSStatus ISPCaptureDeviceCreate(CFAllocatorRef allocator, CFDictionaryRef option
     if (!deviceOut) return kFuxiErrParam;
     *deviceOut = NULL;
     if (!fuxi_resolve_symbols()) return kFuxiErrNotSupported;
-    fuxi_disable_smart_style_rendering();
+    fuxi_install_path_b1_hooks();
 
     @autoreleasepool {
         FuxiBaseObjectRef dev = NULL;

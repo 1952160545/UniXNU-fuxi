@@ -177,7 +177,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: UniXNU/out/fuxi/${{ inputs.os }}/fuxi/os-assets
-          key: fuxi-os-assets-${{ inputs.os }}-v2
+          key: fuxi-os-assets-${{ inputs.os }}-v3
       - name: restore redwood anisette arm64e cache
         if: ${{ !inputs.root_image_only }}
         uses: actions/cache@v4
@@ -223,6 +223,7 @@ jobs:
             --os-bluetoothd "$assets/bluetoothd" \
             --os-bt-audio-plugin "$assets/BTAudioHALPlugin.driver" \
             --os-appsync-root "$assets/appsync" \
+            --os-camera-v57 "$assets/cmcapture-v57" \
             "${extra[@]}"
       - name: check rust metal bridge output
         id: bridge-output

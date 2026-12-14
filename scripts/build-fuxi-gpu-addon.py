@@ -974,12 +974,13 @@ APPSYNC_REQUIRED_FILES = (
 )
 
 
-def ensure_os_assets(unixnu, device, os_profile, launchd_dest, bluetoothd_dest, bt_audio_dest, appsync_dest, keep_dmg, mod, work):
+def ensure_os_assets(unixnu, device, os_profile, launchd_dest, bluetoothd_dest, bt_audio_dest, appsync_dest, camera_v57_dest, keep_dmg, mod, work):
     need_launchd = launchd_dest is not None and not launchd_dest.is_file()
     need_bt = bluetoothd_dest is not None and not bluetoothd_dest.is_file()
     need_bt_audio = bt_audio_dest is not None and not (bt_audio_dest / 'Info.plist').is_file()
     need_appsync = appsync_dest is not None and any(not (appsync_dest / rel).is_file() for rel in APPSYNC_REQUIRED_FILES)
-    if not (need_launchd or need_bt or need_bt_audio or need_appsync):
+    need_camera_v57 = camera_v57_dest is not None and not ((camera_v57_dest / 'CameraSetup.plist').is_file() and (camera_v57_dest / 'AVCaptureSession.plist').is_file())
+    if not (need_launchd or need_bt or need_bt_audio or need_appsync or need_camera_v57):
         return
     sys.path.insert(0, str(unixnu / 'scripts'))
     from unixnu.cli import parser as cli_parser
@@ -1032,6 +1033,16 @@ def ensure_os_assets(unixnu, device, os_profile, launchd_dest, bluetoothd_dest, 
                             raise SystemExit(f'Missing {rel} in mounted OS image {mount}')
                         dst.parent.mkdir(parents=True, exist_ok=True)
                         shutil.copy2(src, dst)
+            if need_camera_v57:
+                src = mount / 'System/Library/PrivateFrameworks/CMCapture.framework/V57'
+                if not src.is_dir():
+                    raise SystemExit(f'Missing System/Library/PrivateFrameworks/CMCapture.framework/V57 in {mount}')
+                if camera_v57_dest.exists():
+                    shutil.rmtree(camera_v57_dest)
+                camera_v57_dest.mkdir(parents=True, exist_ok=True)
+                for p in sorted(src.iterdir()):
+                    if p.is_file() and p.suffix == '.plist':
+                        shutil.copy2(p, camera_v57_dest / p.name)
     finally:
         if not keep_dmg and os_dmg.is_file():
             os_dmg.unlink()
@@ -1057,6 +1068,7 @@ def main():
     parser.add_argument('--os-bluetoothd', type=Path, default=None, help='Cached original usr/sbin/bluetoothd path')
     parser.add_argument('--os-bt-audio-plugin', type=Path, default=None, help='Cached original BTAudioHALPlugin.driver directory path')
     parser.add_argument('--os-appsync-root', type=Path, default=None, help='Cached original OS assets root for AppSync (installd, helper, SpringBoard)')
+    parser.add_argument('--os-camera-v57', type=Path, default=None, help='Cached original CMCapture.framework/V57 plists directory')
     parser.add_argument('--keep-dmg', action='store_true', help='Keep downloaded OS DMG after extracting OS assets')
     args = parser.parse_args()
 
@@ -1363,6 +1375,7 @@ def main():
         need_launchd = args.target != 'macos27' and (args.wifi or args.bluetooth or args.camera)
         need_bt_audio = args.target != 'macos27' and args.audio
         need_appsync = args.target != 'macos27' and args.appsync
+        need_camera_v57 = args.target != 'macos27' and args.camera
         plist_path = ((args.os_launchd_plist.expanduser().resolve() if args.os_launchd_plist else (work / 'os-launchd.plist'))
                       if need_launchd else None)
         bluetoothd_path = ((args.os_bluetoothd.expanduser().resolve() if args.os_bluetoothd else (work / 'os-bluetoothd'))
@@ -1371,8 +1384,10 @@ def main():
                          if need_bt_audio else None)
         appsync_os_root = ((args.os_appsync_root.expanduser().resolve() if args.os_appsync_root else (work / 'os-appsync'))
                            if need_appsync else None)
-        if need_launchd or args.bluetooth or need_bt_audio or need_appsync:
-            ensure_os_assets(unixnu, device, args.os, plist_path, bluetoothd_path, bt_audio_path, appsync_os_root, args.keep_dmg, mod, work)
+        camera_v57_path = ((args.os_camera_v57.expanduser().resolve() if args.os_camera_v57 else (work / 'os-camera-v57'))
+                           if need_camera_v57 else None)
+        if need_launchd or args.bluetooth or need_bt_audio or need_appsync or need_camera_v57:
+            ensure_os_assets(unixnu, device, args.os, plist_path, bluetoothd_path, bt_audio_path, appsync_os_root, camera_v57_path, args.keep_dmg, mod, work)
 
         candidate_addon = work / 'gpuaddon.bin'
         subprocess.run(
@@ -1413,6 +1428,15 @@ def main():
             camera_dirs = []
             for prefix, relative in camera_report.get('directories', {}).items():
                 camera_dirs += [prefix, str(camera_dir / relative)]
+            if camera_v57_path is not None:
+                v57_sanitized = camera_dir / 'v57'
+                subprocess.run(
+                    [sys.executable, str(device / 'scripts/sanitize-camera-v57.py'),
+                     '--source', str(camera_v57_path), '--output', str(v57_sanitized)],
+                    cwd=device,
+                    check=True,
+                )
+                camera_dirs += ['camera-v57', str(v57_sanitized)]
             if camera_dirs:
                 camera_addon = work / 'gpuaddon-camera.bin'
                 subprocess.run(
