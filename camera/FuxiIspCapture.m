@@ -2025,12 +2025,12 @@ static int fuxi_inference_perform(id self, SEL _cmd, uint64_t connID,
         Ivar mapIv = class_getInstanceVariable(cls, "_connectionsByIdentifier");
         if (lockIv && mapIv) {
             os_unfair_lock_t lock = (os_unfair_lock_t)((char *)(__bridge void *)self + ivar_getOffset(lockIv));
-            id map = *(__unsafe_unretained id *)((char *)(__bridge void *)self + ivar_getOffset(mapIv));
+            id map = object_getIvar(self, mapIv);
             id fb = nil;
             os_unfair_lock_lock(lock);
             if (map) {
-                id conn = ((id (*)(id, SEL, id))objc_msgSend)(map, sel_registerName("objectForKey:"),
-                                                              (id)(uintptr_t)connID);
+                id conn = ((id (*)(id, SEL, uintptr_t))objc_msgSend)(map, sel_registerName("objectForKey:"),
+                                                                     (uintptr_t)connID);
                 if (conn) {
                     fb = ((id (*)(id, SEL))objc_msgSend)(conn, sel_registerName("framebuffer"));
                 }
