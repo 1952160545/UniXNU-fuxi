@@ -37,7 +37,7 @@ typedef bool (^fx_stream_block)(fx_stream_entry *entry, int error);
 static const char *const kDefaultProcesses[] = {
     "audiomxd", "VirtualAudio", "mediaserverd",
     "hapticd", "mediaplaybackd", "AudioConverterService", "voicememod",
-    "cameracaptured", "Camera", "Files", "Weather", "weatherd", "backboardd",
+    "cameracaptured", "Camera", "Photos", "MobileSlideShow", "assetsd", "Files", "Weather", "weatherd", "backboardd",
     "AppStore", "appstored", "itunesstored",
     "Journal", "Podcasts", "MobileStore", "Freeform", "Translate",
     "Setup", "budd", "mobileactivationd", "purplebuddy",

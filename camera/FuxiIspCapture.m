@@ -25,6 +25,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <unistd.h>
 #if __has_include(<ptrauth.h>)
 #include <ptrauth.h>
 #endif
@@ -510,7 +511,6 @@ static NSMutableDictionary *fuxi_make_frame_metadata(bool isFront, int32_t fmtId
     size_t idx = (fmtIdx >= 0 && (size_t)fmtIdx < count) ? (size_t)fmtIdx : 0u;
     const FuxiStreamFormatSpec *spec = &table[idx];
     int64_t tsNs = (pts.timescale > 0) ? (int64_t)(((__int128)pts.value * 1000000000LL) / pts.timescale) : 0;
-    static const uint8_t kEmptyIspMotion[8] = { 0 }; /* version=0, sampleCount=0 (verified sub_1b054e454) */
     NSDictionary *unitRect = @{ @"X": @0.0, @"Y": @0.0, @"Width": @1.0, @"Height": @1.0 };
     return [NSMutableDictionary dictionaryWithDictionary:@{
         @"PortType": isFront ? @"PortTypeFrontSuperWide" : @"PortTypeBack",
@@ -531,7 +531,6 @@ static NSMutableDictionary *fuxi_make_frame_metadata(bool isFront, int32_t fmtId
         @"FrameCount": @(frameNum),
         @"FocusPosition": @128,
         @"CurrentFocusPosition": @128,
-        @"ISPMotionData": [NSData dataWithBytes:kEmptyIspMotion length:sizeof(kEmptyIspMotion)],
         @"AEStable": @YES,
         @"AFStable": @YES,
         @"AWBStable": @YES,
@@ -710,7 +709,7 @@ static CVPixelBufferRef fuxi_create_filled_pixel_buffer(FuxiStreamStorage *st,
              * allocations so slow software BWPixelTransferNode scaling can never grow
              * cameracaptured into a Jetsam OOM storm, and NEVER fall back to unpooled
              * CVPixelBufferCreate() for preview frames. */
-            NSUInteger maxBufs = 6u;
+            NSUInteger maxBufs = 4u;
             CFDictionaryRef poolAttrs = CVPixelBufferPoolGetAttributes(pool);
             if (poolAttrs) {
                 id minObj = ((__bridge NSDictionary *)poolAttrs)[(__bridge NSString *)kCVPixelBufferPoolMinimumBufferCountKey];
@@ -719,7 +718,7 @@ static CVPixelBufferRef fuxi_create_filled_pixel_buffer(FuxiStreamStorage *st,
                     if (minCount > maxBufs) maxBufs = minCount;
                 }
             }
-            if (maxBufs > 10u) maxBufs = 10u;
+            if (maxBufs > 8u) maxBufs = 8u;
             NSDictionary *aux = @{
                 (__bridge NSString *)kCVPixelBufferPoolAllocationThresholdKey: @(maxBufs),
             };
@@ -1690,17 +1689,46 @@ static OSStatus fuxi_stream_start(FuxiBaseObjectRef obj) {
     return noErr;
 }
 
+static void fuxi_flush_dict_pools(NSDictionary *configs, NSDictionary *pools) {
+    if ([pools isKindOfClass:NSDictionary.class]) {
+        for (id key in pools) {
+            id pObj = pools[key];
+            if (pObj && CFGetTypeID((__bridge CFTypeRef)pObj) == CVPixelBufferPoolGetTypeID()) {
+                CVPixelBufferPoolFlush((__bridge CVPixelBufferPoolRef)pObj,
+                                       kCVPixelBufferPoolFlushExcessBuffers);
+            }
+        }
+    }
+    if ([configs isKindOfClass:NSDictionary.class]) {
+        for (id key in configs) {
+            id rawCfg = configs[key];
+            if ([rawCfg isKindOfClass:NSDictionary.class]) {
+                id pObj = ((NSDictionary *)rawCfg)[@"BufferPool"];
+                if (pObj && CFGetTypeID((__bridge CFTypeRef)pObj) == CVPixelBufferPoolGetTypeID()) {
+                    CVPixelBufferPoolFlush((__bridge CVPixelBufferPoolRef)pObj,
+                                           kCVPixelBufferPoolFlushExcessBuffers);
+                }
+            }
+        }
+    }
+}
+
 static OSStatus fuxi_stream_stop(FuxiBaseObjectRef obj) {
     if (!obj) return kFuxiErrParam;
     FuxiStreamStorage *st = (FuxiStreamStorage *)gCMBaseObjectGetDerivedStorage(obj);
     if (!st) return kFuxiErrParam;
 
+    NSDictionary *configsSnap = nil;
+    NSDictionary *poolsSnap = nil;
     os_unfair_lock_lock(&st->lock);
     bool wasRunning = st->running;
     fuxi_stream_stop_timer_locked(st);
+    configsSnap = st->outputConfigs ? [(__bridge NSDictionary *)st->outputConfigs copy] : nil;
+    poolsSnap = st->bufferPools ? [(__bridge NSDictionary *)st->bufferPools copy] : nil;
     os_unfair_lock_unlock(&st->lock);
 
     if (wasRunning) {
+        fuxi_flush_dict_pools(configsSnap, poolsSnap);
         fuxi_cam_log("stream(%s) STOP frames=%llu (sess=%llu hits=%llu poolDrops=%llu noPool=%llu)",
                      st->isFront ? "Front-WHITE" : "Back-BLUE",
                      (unsigned long long)__atomic_load_n(&st->framesSent, __ATOMIC_RELAXED),
@@ -2149,7 +2177,184 @@ static int fuxi_inference_perform(id self, SEL _cmd, uint64_t connID,
         self, _cmd, connID, inputSB, attachSB, skipTypes);
 }
 
+#define FUXI_VCP_HEVC_CFG_PATH "/System/Library/MediaCapture/vcp_hevc.cfg"
+
+static bool fuxi_vcp_cfg_ready(void) {
+    static int sReady = 0; /* 0=unknown, 1=ok, -1=absent */
+    int st = __atomic_load_n(&sReady, __ATOMIC_ACQUIRE);
+    if (st == 0) {
+        st = (access(FUXI_VCP_HEVC_CFG_PATH, R_OK) == 0) ? 1 : -1;
+        __atomic_store_n(&sReady, st, __ATOMIC_RELEASE);
+    }
+    return st > 0;
+}
+
+static bool fuxi_is_vcp_domain(CFStringRef ident) {
+    return ident != NULL &&
+           CFGetTypeID(ident) == CFStringGetTypeID() &&
+           CFEqual(ident, CFSTR("com.apple.VideoProcessing"));
+}
+
+static bool fuxi_is_vcp_config_key(CFStringRef key) {
+    return key != NULL &&
+           CFGetTypeID(key) == CFStringGetTypeID() &&
+           CFEqual(key, CFSTR("config"));
+}
+
+static CFDictionaryRef fuxi_vcp_prefs_dict(void) {
+    static CFDictionaryRef sDict = NULL;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        const void *k = CFSTR("config");
+        const void *v = CFSTR(FUXI_VCP_HEVC_CFG_PATH);
+        sDict = CFDictionaryCreate(kCFAllocatorDefault, &k, &v, 1,
+                                   &kCFTypeDictionaryKeyCallBacks,
+                                   &kCFTypeDictionaryValueCallBacks);
+    });
+    return sDict;
+}
+
+static CFArrayRef fuxi_vcp_prefs_keys(void) {
+    static CFArrayRef sKeys = NULL;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        const void *k = CFSTR("config");
+        sKeys = CFArrayCreate(kCFAllocatorDefault, &k, 1, &kCFTypeArrayCallBacks);
+    });
+    return sKeys;
+}
+
+static void fuxi_log_vcp_cfg_hit(const char *via) {
+    static int sLogged = 0;
+    if (__atomic_exchange_n(&sLogged, 1, __ATOMIC_RELAXED) == 0) {
+        fuxi_cam_log("VCPHEVC config served via %s -> %s", via, FUXI_VCP_HEVC_CFG_PATH);
+    }
+}
+
+static bool fuxi_prefs_source_is_vcp(id src) {
+    if (!src) return false;
+    SEL domSel = sel_registerName("domainIdentifier");
+    if (![src respondsToSelector:domSel]) return false;
+    CFStringRef domain = ((CFStringRef (*)(id, SEL))objc_msgSend)(src, domSel);
+    return fuxi_is_vcp_domain(domain);
+}
+
+/* VCPHEVC.videocodec reads com.apple.VideoProcessing via CFStringGetCStringPtr(), which
+ * rejects arm64e NSTaggedPointerString keys from cfprefsd XPC (e.g. "config"). Intercept
+ * CoreFoundation's internal CFPrefsSource / _CFXPreferences ObjC entrypoints in-process
+ * and serve static compile-time non-tagged CFSTR("config") -> FUXI_VCP_HEVC_CFG_PATH so
+ * VCPHEVC enables 8-thread WPP + fast RDO (~8.3s -> ~1s for 4032x3024 HEIC stills). */
+static void fuxi_install_vcphevc_config_hooks(void) {
+    if (!fuxi_vcp_cfg_ready()) {
+        fuxi_cam_log("VCPHEVC config absent at %s (using slow encoder defaults)", FUXI_VCP_HEVC_CFG_PATH);
+        return;
+    }
+    unsigned hooked = 0;
+    const char *srcClasses[] = { "CFPrefsPlistSource", "CFPrefsSearchListSource" };
+    SEL copyDictSel = sel_registerName("alreadylocked_copyDictionary");
+    SEL copyKeysSel = sel_registerName("alreadylocked_copyKeyList");
+    SEL copyValSel = sel_registerName("alreadylocked_copyValueForKey:");
+    for (size_t i = 0; i < sizeof(srcClasses) / sizeof(srcClasses[0]); ++i) {
+        Class cls = objc_getClass(srcClasses[i]);
+        if (!cls) continue;
+        Class superCls = class_getSuperclass(cls);
+
+        Method md = class_getInstanceMethod(cls, copyDictSel);
+        if (md && md != class_getInstanceMethod(superCls, copyDictSel)) {
+            typedef CFDictionaryRef (*FuxiCopyDictFn)(id, SEL);
+            FuxiCopyDictFn orig = (FuxiCopyDictFn)method_getImplementation(md);
+            const char *cname = srcClasses[i];
+            IMP repl = imp_implementationWithBlock(^CFDictionaryRef(id obj) {
+                if (fuxi_prefs_source_is_vcp(obj)) {
+                    CFDictionaryRef d = fuxi_vcp_prefs_dict();
+                    if (d) {
+                        fuxi_log_vcp_cfg_hit(cname);
+                        return (CFDictionaryRef)CFRetain(d);
+                    }
+                }
+                return orig(obj, copyDictSel);
+            });
+            method_setImplementation(md, repl);
+            hooked++;
+        }
+
+        Method mk = class_getInstanceMethod(cls, copyKeysSel);
+        if (mk && mk != class_getInstanceMethod(superCls, copyKeysSel)) {
+            typedef CFArrayRef (*FuxiCopyKeysFn)(id, SEL);
+            FuxiCopyKeysFn orig = (FuxiCopyKeysFn)method_getImplementation(mk);
+            const char *cname = srcClasses[i];
+            IMP repl = imp_implementationWithBlock(^CFArrayRef(id obj) {
+                if (fuxi_prefs_source_is_vcp(obj)) {
+                    CFArrayRef ks = fuxi_vcp_prefs_keys();
+                    if (ks) {
+                        fuxi_log_vcp_cfg_hit(cname);
+                        return (CFArrayRef)CFRetain(ks);
+                    }
+                }
+                return orig(obj, copyKeysSel);
+            });
+            method_setImplementation(mk, repl);
+            hooked++;
+        }
+
+        Method mv = class_getInstanceMethod(cls, copyValSel);
+        if (mv && mv != class_getInstanceMethod(superCls, copyValSel)) {
+            typedef CFTypeRef (*FuxiCopyValFn)(id, SEL, CFStringRef);
+            FuxiCopyValFn orig = (FuxiCopyValFn)method_getImplementation(mv);
+            const char *cname = srcClasses[i];
+            IMP repl = imp_implementationWithBlock(^CFTypeRef(id obj, CFStringRef key) {
+                if (fuxi_prefs_source_is_vcp(obj) && fuxi_is_vcp_config_key(key)) {
+                    fuxi_log_vcp_cfg_hit(cname);
+                    return CFRetain(CFSTR(FUXI_VCP_HEVC_CFG_PATH));
+                }
+                return orig(obj, copyValSel, key);
+            });
+            method_setImplementation(mv, repl);
+            hooked++;
+        }
+    }
+
+    Class xprefs = objc_getClass("_CFXPreferences");
+    if (xprefs) {
+        SEL appValSel = sel_registerName("copyAppValueForKey:identifier:container:configurationURL:");
+        Method ma = class_getInstanceMethod(xprefs, appValSel);
+        if (ma) {
+            typedef CFTypeRef (*FuxiCopyAppValFn)(id, SEL, CFStringRef, CFStringRef, CFStringRef, CFURLRef);
+            FuxiCopyAppValFn orig = (FuxiCopyAppValFn)method_getImplementation(ma);
+            IMP repl = imp_implementationWithBlock(^CFTypeRef(id obj, CFStringRef key, CFStringRef ident,
+                                                              CFStringRef container, CFURLRef cfgURL) {
+                if (fuxi_is_vcp_domain(ident) && fuxi_is_vcp_config_key(key)) {
+                    fuxi_log_vcp_cfg_hit("_CFXPreferences.copyAppValue");
+                    return CFRetain(CFSTR(FUXI_VCP_HEVC_CFG_PATH));
+                }
+                return orig(obj, appValSel, key, ident, container, cfgURL);
+            });
+            method_setImplementation(ma, repl);
+            hooked++;
+        }
+
+        SEL valSel = sel_registerName("copyValueForKey:identifier:user:host:container:");
+        Method mv = class_getInstanceMethod(xprefs, valSel);
+        if (mv) {
+            typedef CFTypeRef (*FuxiCopyValFullFn)(id, SEL, CFStringRef, CFStringRef, CFStringRef, CFStringRef, CFStringRef);
+            FuxiCopyValFullFn orig = (FuxiCopyValFullFn)method_getImplementation(mv);
+            IMP repl = imp_implementationWithBlock(^CFTypeRef(id obj, CFStringRef key, CFStringRef ident,
+                                                              CFStringRef user, CFStringRef host, CFStringRef container) {
+                if (fuxi_is_vcp_domain(ident) && fuxi_is_vcp_config_key(key)) {
+                    fuxi_log_vcp_cfg_hit("_CFXPreferences.copyValue");
+                    return CFRetain(CFSTR(FUXI_VCP_HEVC_CFG_PATH));
+                }
+                return orig(obj, valSel, key, ident, user, host, container);
+            });
+            method_setImplementation(mv, repl);
+            hooked++;
+        }
+    }
+    fuxi_cam_log("VCPHEVC preference hooks installed (%u methods, cfg=%s)", hooked, FUXI_VCP_HEVC_CFG_PATH);
+}
+
 static void fuxi_register_software_hevc(void) {
+    fuxi_install_vcphevc_config_hooks();
     void *codec = dlopen("/System/Library/VideoCodecs/VCPHEVC.videocodec", RTLD_NOW | RTLD_LOCAL);
     void *vt = dlopen("/System/Library/Frameworks/VideoToolbox.framework/VideoToolbox", RTLD_NOW | RTLD_GLOBAL);
     void *create = codec ? dlsym(codec, "HEVCVideoEncoder_CreateInstance") : NULL;
