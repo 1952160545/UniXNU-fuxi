@@ -25,11 +25,13 @@
 #include <os/log.h>
 
 #include "fuxi-anisetted-http.h"
+#include "fuxi_fpdec.h"
 
 #include <arpa/inet.h>
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <netdb.h>
 #include <netinet/in.h>
 #include <poll.h>
@@ -1916,10 +1918,10 @@ handle_client(int cfd)
             if (now_ms >= __atomic_load_n(&g_local_sapd_dead_until_ms, __ATOMIC_RELAXED)) {
                 if (http_forward_to_host("127.0.0.1", 8099u, "POST", "/sign",
                                          req_body.data(), req_body.size(),
-                                         150, 10, false, sig, &err)) {
+                                         500, 25, false, sig, &err)) {
                     src = "sapd";
                 } else {
-                    __atomic_store_n(&g_local_sapd_dead_until_ms, now_ms + 60000LL, __ATOMIC_RELAXED);
+                    __atomic_store_n(&g_local_sapd_dead_until_ms, now_ms + 5000LL, __ATOMIC_RELAXED);
                 }
             }
             if (sig.empty()) {
@@ -2127,6 +2129,126 @@ handle_client(int cfd)
             return;
         }
 
+        if (fuxi_ani_path_is_endpoint(path, "/v1/fairplay/status")) {
+            size_t creds = fuxi_fpdec_count_creds(RW_FPDEC_DEFAULT_CRED_DIR);
+            bool armed = (creds > 0u);
+            if (armed) {
+                int afd = open("/private/var/db/fuxi-fairplay/.fpdec_armed", O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+                if (afd >= 0) close(afd);
+            }
+            char jbuf[256];
+            snprintf(jbuf, sizeof(jbuf),
+                     "{\"ok\":true,\"armed\":%s,\"creds\":%zu,\"cred_dir\":\"%s\"}",
+                     armed ? "true" : "false", creds, RW_FPDEC_DEFAULT_CRED_DIR);
+            send_http_json(cfd, 200, "OK", std::string(jbuf));
+            close(cfd);
+            return;
+        }
+        if (fuxi_ani_path_is_endpoint(path, "/v1/fairplay/decrypt")) {
+            static pthread_mutex_t s_fpdec_mu = PTHREAD_MUTEX_INITIALIZER;
+            if (strcmp(method, "POST") != 0) {
+                send_http_json(cfd, 405, "Method Not Allowed", "{\"error\":\"method_not_allowed\"}");
+                close(cfd);
+                return;
+            }
+            std::string bundle_path;
+            if (!req_body.empty()) {
+                NSData *bd = [NSData dataWithBytes:req_body.data() length:req_body.size()];
+                id parsed = [NSJSONSerialization JSONObjectWithData:bd options:0 error:nil];
+                if ([parsed isKindOfClass:NSDictionary.class]) {
+                    id b = ((NSDictionary *)parsed)[@"bundle"];
+                    if ([b isKindOfClass:NSString.class]) {
+                        bundle_path = [(NSString *)b UTF8String] ?: "";
+                    }
+                } else if (req_body[0] == '/') {
+                    bundle_path.assign((const char *)req_body.data(), req_body.size());
+                    while (!bundle_path.empty() && (bundle_path.back() == '\n' || bundle_path.back() == '\r' || bundle_path.back() == ' ')) {
+                        bundle_path.pop_back();
+                    }
+                }
+            }
+            if (bundle_path.empty() ||
+                (bundle_path.rfind("/private/var/containers/Bundle/Application/", 0) != 0 &&
+                 bundle_path.rfind("/var/containers/Bundle/Application/", 0) != 0)) {
+                send_http_json(cfd, 400, "Bad Request", "{\"error\":\"invalid_bundle_path\"}");
+                close(cfd);
+                return;
+            }
+            struct timeval ltv = {60, 0};
+            (void)setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &ltv, sizeof(ltv));
+            rw_fpdec_stats_t st;
+            memset(&st, 0, sizeof(st));
+            pthread_mutex_lock(&s_fpdec_mu);
+            rw_fpdec_err_t derr = fuxi_fpdec_decrypt_bundle(
+                bundle_path.c_str(), RW_FPDEC_DEFAULT_CRED_DIR, RW_FPDEC_DEFAULT_LDID_PATH, &st);
+            pthread_mutex_unlock(&s_fpdec_mu);
+            os_log_error(g_log, "fuxi-anisetted: fpdec bundle=%{public}s err=%{public}s dec=%u clear=%u unm=%u pages=%llu",
+                         bundle_path.c_str(), rw_fpdec_err_str(derr),
+                         st.binaries_decrypted, st.binaries_already_clear, st.binaries_unmatched,
+                         (unsigned long long)st.pages_decrypted);
+            char jbuf[384];
+            snprintf(jbuf, sizeof(jbuf),
+                     "{\"ok\":%s,\"status\":\"%s\",\"decrypted\":%u,\"clear\":%u,\"unmatched\":%u,\"pages\":%llu,\"errors\":%u}",
+                     (derr == RW_FPDEC_OK) ? "true" : "false", rw_fpdec_err_str(derr),
+                     st.binaries_decrypted, st.binaries_already_clear, st.binaries_unmatched,
+                     (unsigned long long)st.pages_decrypted, st.errors);
+            send_http_json(cfd, (derr == RW_FPDEC_OK) ? 200 : 500,
+                           (derr == RW_FPDEC_OK) ? "OK" : "Internal Server Error", std::string(jbuf));
+            close(cfd);
+            return;
+        }
+        if (fuxi_ani_path_is_endpoint(path, "/v1/fairplay/scan")) {
+            static pthread_mutex_t s_scan_mu = PTHREAD_MUTEX_INITIALIZER;
+            rw_fpdec_stats_t st;
+            memset(&st, 0, sizeof(st));
+            pthread_mutex_lock(&s_scan_mu);
+            rw_fpdec_err_t derr = fuxi_fpdec_scan_installed(
+                RW_FPDEC_DEFAULT_APPS_ROOT, RW_FPDEC_DEFAULT_CRED_DIR, RW_FPDEC_DEFAULT_LDID_PATH, &st);
+            pthread_mutex_unlock(&s_scan_mu);
+            char jbuf[384];
+            snprintf(jbuf, sizeof(jbuf),
+                     "{\"ok\":%s,\"bundles\":%u,\"decrypted_bundles\":%u,\"binaries_decrypted\":%u,\"pages\":%llu,\"errors\":%u}",
+                     (derr == RW_FPDEC_OK) ? "true" : "false",
+                     st.bundles_scanned, st.bundles_decrypted, st.binaries_decrypted,
+                     (unsigned long long)st.pages_decrypted, st.errors);
+            send_http_json(cfd, 200, "OK", std::string(jbuf));
+            close(cfd);
+            return;
+        }
+        if (fuxi_ani_path_is_endpoint(path, "/v1/fairplay/import")) {
+            if (strcmp(method, "POST") != 0 || req_body.empty()) {
+                send_http_json(cfd, 400, "Bad Request", "{\"error\":\"missing_credential_body\"}");
+                close(cfd);
+                return;
+            }
+            const char *sel_q = strstr(path, "selector=");
+            char sel_buf[32] = "";
+            if (sel_q) {
+                sel_q += 9;
+                size_t si = 0;
+                while (sel_q[si] && sel_q[si] != '&' && si + 1 < sizeof(sel_buf)) {
+                    sel_buf[si] = sel_q[si];
+                    si++;
+                }
+                sel_buf[si] = '\0';
+            }
+            char saved[PATH_MAX] = "";
+            rw_fpdec_err_t ierr = fuxi_fpdec_import_cred_bytes(
+                req_body.data(), req_body.size(), RW_FPDEC_DEFAULT_CRED_DIR,
+                sel_buf[0] ? sel_buf : NULL, saved, sizeof(saved));
+            if (ierr == RW_FPDEC_OK) {
+                int afd = open("/private/var/db/fuxi-fairplay/.fpdec_armed", O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+                if (afd >= 0) close(afd);
+                os_log_error(g_log, "fuxi-anisetted: imported FairPlay credential -> %{public}s", saved);
+                send_http_json(cfd, 200, "OK", "{\"ok\":true,\"armed\":true}");
+            } else {
+                char ebuf[128];
+                snprintf(ebuf, sizeof(ebuf), "{\"ok\":false,\"error\":\"%s\"}", rw_fpdec_err_str(ierr));
+                send_http_json(cfd, 400, "Bad Request", std::string(ebuf));
+            }
+            close(cfd);
+            return;
+        }
         send_http_json(cfd, 404, "Not Found", "{\"error\":\"not_found\"}");
         close(cfd);
     }
@@ -2161,6 +2283,12 @@ main(int argc, char **argv)
         pthread_mutex_lock(&g_state.mu);
         g_state.load_from_disk_locked();
         pthread_mutex_unlock(&g_state.mu);
+        (void)mkdir(RW_FPDEC_DEFAULT_CRED_DIR, 0700);
+        if (fuxi_fpdec_count_creds(RW_FPDEC_DEFAULT_CRED_DIR) > 0u) {
+            int afd = open("/private/var/db/fuxi-fairplay/.fpdec_armed", O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+            if (afd >= 0) close(afd);
+            os_log_error(g_log, "fuxi-anisetted: FairPlay decryptor armed (%{public}s)", RW_FPDEC_DEFAULT_CRED_DIR);
+        }
     }
 
     int lfd = socket(AF_INET, SOCK_STREAM, 0);

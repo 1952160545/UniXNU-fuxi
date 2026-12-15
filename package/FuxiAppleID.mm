@@ -4,7 +4,9 @@
 // amsaccountsd, Preferences, and AppStore via kernel FUXI_P_LCOMPAT (DYLD_INSERT_LIBRARIES).
 #import <Foundation/Foundation.h>
 #import <Security/Security.h>
+#include <CommonCrypto/CommonDigest.h>
 #include <arpa/inet.h>
+#include <dirent.h>
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -12,6 +14,7 @@
 #include <poll.h>
 #include <pthread.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/time.h>
 #include <unistd.h>
 #include <mach-o/dyld.h>
@@ -35,6 +38,7 @@ enum : unsigned {
     kRoleAnisette     = 1u << 5,
     kRoleMescal       = 1u << 6,
     kRoleStoreCatalog = 1u << 7,
+    kRoleInstalld     = 1u << 8,
 };
 
 static unsigned gRoles = kRoleNone;
@@ -479,23 +483,61 @@ static NSData *fuxi_http_request_raw(const char *host, uint16_t port, const char
     if (statusOut) *statusOut = 0;
     if (errOut) *errOut = 0;
     int err = 0;
-    int fd = fuxi_connect_timeout(host, port, connTimeoutMs, &err);
-    if (fd < 0 && err == ETIMEDOUT && connTimeoutMs >= 2500) {
+    int fd = -1;
+    if (host && strcmp(host, "127.0.0.1") == 0) {
+        fd = socket(AF_INET, SOCK_STREAM, 0);
+        if (fd < 0) {
+            if (errOut) *errOut = errno;
+            return nil;
+        }
+        int one = 1;
+        setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+        struct timeval tv = {ioTimeoutSec > 0 ? ioTimeoutSec : 15, 0};
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+        struct sockaddr_in addr = {};
+        addr.sin_len = sizeof(addr);
+        addr.sin_family = AF_INET;
+        addr.sin_port = htons(port);
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
+            if (errOut) *errOut = errno;
+            close(fd);
+            return nil;
+        }
+    } else {
         fd = fuxi_connect_timeout(host, port, connTimeoutMs, &err);
+        if (fd < 0 && err == ETIMEDOUT && connTimeoutMs >= 2500) {
+            fd = fuxi_connect_timeout(host, port, connTimeoutMs, &err);
+        }
+        if (fd < 0) {
+            if (errOut) *errOut = err;
+            return nil;
+        }
+        struct timeval tv = {ioTimeoutSec, 0};
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
     }
-    if (fd < 0) {
-        if (errOut) *errOut = err;
-        return nil;
-    }
-    struct timeval tv = {ioTimeoutSec, 0};
-    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
     char hdr[256];
     int hl = snprintf(hdr, sizeof(hdr),
                       "%s %s HTTP/1.1\r\nHost: %s:%u\r\nContent-Length: %lu\r\nConnection: close\r\n\r\n",
                       method, reqPath, host, (unsigned)port, (unsigned long)payload.length);
-    send(fd, hdr, (size_t)hl, 0);
-    if (payload.length > 0) send(fd, payload.bytes, payload.length, 0);
+    NSMutableData *wire = [NSMutableData dataWithCapacity:(NSUInteger)hl + payload.length];
+    [wire appendBytes:hdr length:(NSUInteger)hl];
+    if (payload.length > 0) [wire appendData:payload];
+    const uint8_t *wp = (const uint8_t *)wire.bytes;
+    size_t wrem = wire.length;
+    while (wrem > 0) {
+        ssize_t wn = send(fd, wp, wrem, 0);
+        if (wn < 0 && errno == EINTR) continue;
+        if (wn <= 0) {
+            if (errOut) *errOut = (wn < 0) ? errno : EPIPE;
+            close(fd);
+            return nil;
+        }
+        wp += (size_t)wn;
+        wrem -= (size_t)wn;
+    }
     NSMutableData *resp = [NSMutableData data];
     char buf[2048];
     ssize_t n;
@@ -1518,7 +1560,43 @@ static IMP gOrigNsSessDataTaskAuth;
 static BOOL gHookedNsSessDataTaskAuth;
 static IMP gOrigKbSyncAcct, gOrigKbSyncLegacy, gOrigKbSyncSwift;
 static BOOL gHookedKbSyncAcct, gHookedKbSyncLegacy, gHookedKbSyncSwift;
+static BOOL gHookedKbImport, gHookedKbImportLegacy;
+static IMP gOrigKbImport, gOrigKbImportLegacy;
+static BOOL gHookedAppDlMain, gHookedAppInstMain;
+static IMP gOrigAppDlMain, gOrigAppInstMain;
+static BOOL gHookedMiValidateSinf, gHookedMiFinalizeInstall;
+static IMP gOrigMiValidateSinf, gOrigMiFinalizeInstall;
 static void fuxi_sapd_log(NSString *msg);
+
+static pthread_mutex_t gBuyCapMu = PTHREAD_MUTEX_INITIALIZER;
+static NSString *gWinBuyURL = nil;
+static NSDictionary<NSString *, NSString *> *gWinBuyHdrs = nil;
+static NSDictionary *gWinBuyBody = nil;
+static NSMutableDictionary<NSNumber *, NSData *> *gSinfByItem = nil;
+static NSMutableDictionary<NSString *, NSData *> *gSinfByBundle = nil;
+static __thread int tInAppDlHook = 0;
+static __thread int tInAppInstHook = 0;
+
+static void fuxi_capture_buy_request(NSURLRequest *req) {
+    const char *prog = getprogname();
+    if (!prog || strcmp(prog, "appstored") != 0 || !req) return;
+    NSString *url = req.URL.absoluteString ?: @"";
+    if (![url containsString:@"/buyProduct"]) return;
+    NSData *body = req.HTTPBody;
+    NSDictionary *parsedBody = nil;
+    if (body.length > 0 && body.length <= 262144) {
+        id pl = [NSPropertyListSerialization propertyListWithData:body options:0 format:NULL error:nil];
+        if ([pl isKindOfClass:NSDictionary.class]) {
+            parsedBody = (NSDictionary *)pl;
+        }
+    }
+    NSDictionary *hdrs = req.allHTTPHeaderFields;
+    pthread_mutex_lock(&gBuyCapMu);
+    gWinBuyURL = [url copy];
+    if (hdrs.count > 0) gWinBuyHdrs = [hdrs copy];
+    if (parsedBody.count > 0) gWinBuyBody = [parsedBody copy];
+    pthread_mutex_unlock(&gBuyCapMu);
+}
 
 static id fuxi_ns_sess_data_task_auth(id self, SEL _cmd, NSURLRequest *req) {
     @try {
@@ -1656,6 +1734,31 @@ static id fuxi_kb_sync_swift(id self, SEL _cmd, id accountID, unsigned int txTyp
     return fuxi_kb_sync_common(gOrigKbSyncSwift, self, _cmd, accountID, txType, error);
 }
 
+static BOOL fuxi_kb_import_common(id data, NSError **error) {
+    if ([data isKindOfClass:NSData.class] && [(NSData *)data length] > 0) {
+        static uint32_t sKbImpLog = 0;
+        if (__atomic_fetch_add(&sKbImpLog, 1u, __ATOMIC_RELAXED) < 8u) {
+            fuxi_sapd_log([NSString stringWithFormat:@"KBIMPORT[%s] accepted (%lu B)",
+                           getprogname() ?: "?", (unsigned long)[(NSData *)data length]]);
+        }
+        if (error) *error = nil;
+        return YES;
+    }
+    if (error) {
+        *error = [NSError errorWithDomain:@"AMSErrorDomain" code:204
+                                 userInfo:@{ NSLocalizedDescriptionKey: @"FairPlay keybag unavailable" }];
+    }
+    return NO;
+}
+static BOOL fuxi_kb_import(id self, SEL _cmd, id data, NSError **error) {
+    (void)self; (void)_cmd;
+    return fuxi_kb_import_common(data, error);
+}
+static BOOL fuxi_kb_import_legacy(id self, SEL _cmd, id data, NSError **error) {
+    (void)self; (void)_cmd;
+    return fuxi_kb_import_common(data, error);
+}
+
 static BOOL fuxi_is_interesting_url(NSString *url) {
     if (!url.length) return NO;
     return [url containsString:@"auth.itunes"] || [url containsString:@"buy.itunes"] ||
@@ -1665,6 +1768,7 @@ static BOOL fuxi_is_interesting_url(NSString *url) {
 
 static id fuxi_ams_sess_data_task(id self, SEL _cmd, NSURLRequest *req) {
     @try {
+        fuxi_capture_buy_request(req);
         NSString *url = req.URL.absoluteString ?: @"";
         if (fuxi_is_interesting_url(url)) {
             NSDictionary *hdrs = req.allHTTPHeaderFields ?: @{};
@@ -1782,28 +1886,28 @@ static bool fuxi_mescal_backend_ready(void) {
 static NSData *fuxi_sapd_sign(NSData *payload) {
     if (!payload || payload.length == 0) return nil;
     int64_t nowMs = fuxi_monotonic_ms();
+    int st1 = 0, err1 = 0, st2 = 0, err2 = 0, st3 = 0, err3 = 0;
 
-    /* 1. Try local on-device sapd (127.0.0.1:8099/sign) if present. */
+    /* 1. Try local on-device fuxi-sapd (127.0.0.1:8099/sign). */
     if (nowMs >= __atomic_load_n(&gSapdDeadUntilMs, __ATOMIC_RELAXED)) {
-        int st = 0, err = 0;
-        NSData *sig = fuxi_http_request_raw("127.0.0.1", 8099, "POST", "/sign", payload, 150, 10, &st, &err);
-        if (st == 200 && sig.length > 0) {
+        NSData *sig = fuxi_http_request_raw("127.0.0.1", 8099, "POST", "/sign", payload, 500, 25, &st1, &err1);
+        if (st1 == 200 && sig.length > 0) {
+            __atomic_store_n(&gSapdDeadUntilMs, 0LL, __ATOMIC_RELAXED);
             if (__atomic_fetch_add(&gMescalLogCnt, 1u, __ATOMIC_RELAXED) < 20u) {
                 os_log_error(gLog, "FuxiMescal[%s]: signed %lu B -> %lu B (src=sapd)",
                              getprogname() ?: "?", (unsigned long)payload.length, (unsigned long)sig.length);
             }
             return sig;
         }
-        __atomic_store_n(&gSapdDeadUntilMs, nowMs + 60000LL, __ATOMIC_RELAXED);
+        __atomic_store_n(&gSapdDeadUntilMs, nowMs + 5000LL, __ATOMIC_RELAXED);
     }
 
-    /* 2. Forward via unsandboxed on-device fuxi-anisetted (127.0.0.1:6969/mescal-sign -> Mac relay). */
+    /* 2. Forward via unsandboxed on-device fuxi-anisetted (127.0.0.1:6969/mescal-sign -> sapd/relay). */
     if (nowMs < __atomic_load_n(&gMescalRelayDeadUntilMs, __ATOMIC_RELAXED)) {
         return nil;
     }
-    int st = 0, err = 0;
-    NSData *sig = fuxi_http_request_raw("127.0.0.1", 6969, "POST", "/mescal-sign", payload, 2000, 15, &st, &err);
-    if (st == 200 && sig.length > 0) {
+    NSData *sig = fuxi_http_request_raw("127.0.0.1", 6969, "POST", "/mescal-sign", payload, 2000, 25, &st2, &err2);
+    if (st2 == 200 && sig.length > 0) {
         __atomic_store_n(&gMescalRelayDeadUntilMs, 0LL, __ATOMIC_RELAXED);
         if (__atomic_fetch_add(&gMescalLogCnt, 1u, __ATOMIC_RELAXED) < 20u) {
             os_log_error(gLog, "FuxiMescal[%s]: signed %lu B -> %lu B (src=anisetted)",
@@ -1811,24 +1915,27 @@ static NSData *fuxi_sapd_sign(NSData *payload) {
         }
         return sig;
     }
-    if (st == 0 || st == 404) {
+    if (st2 == 0 || st2 == 404) {
         char host[64] = {0};
         uint16_t port = 16969;
         fuxi_load_absinthe_relay(host, sizeof(host), &port);
-        sig = fuxi_http_request_raw(host, port, "POST", "/mescal-sign", payload, 2500, 15, &st, &err);
-        if (st == 200 && sig.length > 0) {
-            __atomic_store_n(&gMescalRelayDeadUntilMs, 0LL, __ATOMIC_RELAXED);
-            if (__atomic_fetch_add(&gMescalLogCnt, 1u, __ATOMIC_RELAXED) < 20u) {
-                os_log_error(gLog, "FuxiMescal[%s]: signed %lu B -> %lu B (src=direct-relay)",
-                             getprogname() ?: "?", (unsigned long)payload.length, (unsigned long)sig.length);
+        if (host[0] != '\0') {
+            sig = fuxi_http_request_raw(host, port, "POST", "/mescal-sign", payload, 2500, 15, &st3, &err3);
+            if (st3 == 200 && sig.length > 0) {
+                __atomic_store_n(&gMescalRelayDeadUntilMs, 0LL, __ATOMIC_RELAXED);
+                if (__atomic_fetch_add(&gMescalLogCnt, 1u, __ATOMIC_RELAXED) < 20u) {
+                    os_log_error(gLog, "FuxiMescal[%s]: signed %lu B -> %lu B (src=direct-relay)",
+                                 getprogname() ?: "?", (unsigned long)payload.length, (unsigned long)sig.length);
+                }
+                return sig;
             }
-            return sig;
         }
     }
-    __atomic_store_n(&gMescalRelayDeadUntilMs, nowMs + 10000LL, __ATOMIC_RELAXED);
+    __atomic_store_n(&gMescalRelayDeadUntilMs, nowMs + 5000LL, __ATOMIC_RELAXED);
     if (__atomic_fetch_add(&gMescalLogCnt, 1u, __ATOMIC_RELAXED) < 20u) {
-        os_log_error(gLog, "FuxiMescal[%s]: sign failed (%lu B, http=%d errno=%d)",
-                     getprogname() ?: "?", (unsigned long)payload.length, st, err);
+        os_log_error(gLog, "FuxiMescal[%s]: sign failed (%lu B, sapd=%d/%d ani=%d/%d relay=%d/%d)",
+                     getprogname() ?: "?", (unsigned long)payload.length,
+                     st1, err1, st2, err2, st3, err3);
     }
     return nil;
 }
@@ -2532,6 +2639,11 @@ static void fuxi_swizzle(Class cls, const char *selName, IMP replacement, IMP *o
 
 static BOOL gHookedHactivate;
 
+static void fuxi_app_install_dl_main(id self, SEL _cmd, id handler);
+static void fuxi_app_install_inst_main(id self, SEL _cmd);
+static BOOL fuxi_mi_validate_sinf(id self, SEL _cmd, NSError *__autoreleasing *err);
+static BOOL fuxi_mi_finalize_install(id self, SEL _cmd, NSError *__autoreleasing *err);
+
 static void fuxi_install_hooks(void) {
     os_unfair_lock_lock(&gLock);
 
@@ -2710,8 +2822,16 @@ static void fuxi_install_hooks(void) {
             fuxi_swizzle(amsKb, "keybagSyncDataWithAccountID:transactionType:error:", (IMP)fuxi_kb_sync_acct, &gOrigKbSyncAcct, &gHookedKbSyncAcct, "-[AMSKeybag keybagSyncDataWithAccountID:transactionType:error:]");
             fuxi_swizzle(amsKb, "keybagSyncData:transactionType:outError:", (IMP)fuxi_kb_sync_legacy, &gOrigKbSyncLegacy, &gHookedKbSyncLegacy, "-[AMSKeybag keybagSyncData:transactionType:outError:]");
             fuxi_swizzle(amsKb, "keybagSyncDataWithAccountID:transactionType:errorForSwift:", (IMP)fuxi_kb_sync_swift, &gOrigKbSyncSwift, &gHookedKbSyncSwift, "-[AMSKeybag keybagSyncDataWithAccountID:transactionType:errorForSwift:]");
+            fuxi_swizzle_any(amsKb, "importKeybagWithData:error:", (IMP)fuxi_kb_import, &gOrigKbImport, &gHookedKbImport, "-[AMSKeybag importKeybagWithData:error:]");
+            fuxi_swizzle_any(amsKb, "importKeybagData:outError:", (IMP)fuxi_kb_import_legacy, &gOrigKbImportLegacy, &gHookedKbImportLegacy, "-[AMSKeybag importKeybagData:outError:]");
         }
         const char *prog = getprogname();
+        if (prog && !strcmp(prog, "appstored")) {
+            Class dlTask = objc_getClass("AppInstallDownloadTask");
+            fuxi_swizzle_any(dlTask, "mainWithCompletionHandler:", (IMP)fuxi_app_install_dl_main, &gOrigAppDlMain, &gHookedAppDlMain, "-[AppInstallDownloadTask mainWithCompletionHandler:]");
+            Class instTask = objc_getClass("AppInstallInstallTask");
+            fuxi_swizzle_any(instTask, "main", (IMP)fuxi_app_install_inst_main, &gOrigAppInstMain, &gHookedAppInstMain, "-[AppInstallInstallTask main]");
+        }
         if (prog && !strcmp(prog, "accountsd")) {
             Class nsSess = objc_getClass("NSURLSession");
             fuxi_swizzle(nsSess, "dataTaskWithRequest:", (IMP)fuxi_ns_sess_data_task_auth, &gOrigNsSessDataTaskAuth, &gHookedNsSessDataTaskAuth, "-[NSURLSession dataTaskWithRequest:] (auth_native->fast)");
@@ -2777,10 +2897,424 @@ static void fuxi_install_hooks(void) {
         fuxi_swizzle_any(xpcCls, "initWithMachServiceName:options:", (IMP)fuxi_fp_xpc_init_mach, &gOrigFpXpcInitMach, &gHookedFpXpcInitMach, "-[NSXPCConnection initWithMachServiceName:options:] (fairplayd guard)");
     }
 
+    if (gRoles & kRoleInstalld) {
+        Class eb = objc_getClass("MIExecutableBundle");
+        fuxi_swizzle_any(eb, "validateSinfWithError:", (IMP)fuxi_mi_validate_sinf, &gOrigMiValidateSinf, &gHookedMiValidateSinf, "-[MIExecutableBundle validateSinfWithError:]");
+        Class ib = objc_getClass("MIInstallableBundle");
+        fuxi_swizzle_any(ib, "finalizeInstallationWithError:", (IMP)fuxi_mi_finalize_install, &gOrigMiFinalizeInstall, &gHookedMiFinalizeInstall, "-[MIInstallableBundle finalizeInstallationWithError:]");
+    }
+
     os_unfair_lock_unlock(&gLock);
 }
 
 static void fuxi_install_akd_aps_hook(void);
+
+// ============================================================================
+// App Store Phase 2: Variant B Plaintext IPA Rewrite + SINF Cache + installd Sync Decrypt
+// ============================================================================
+static id fuxi_ivar_obj(id obj, const char *name) {
+    if (!obj || !name) return nil;
+    Class cls = object_getClass(obj);
+    Ivar iv = cls ? class_getInstanceVariable(cls, name) : NULL;
+    return iv ? object_getIvar(obj, iv) : nil;
+}
+
+static uint64_t fuxi_obj_u64(id obj) {
+    if ([obj isKindOfClass:NSNumber.class]) return [(NSNumber *)obj unsignedLongLongValue];
+    if ([obj isKindOfClass:NSString.class]) return strtoull([(NSString *)obj UTF8String] ?: "0", NULL, 10);
+    return 0ULL;
+}
+
+static void fuxi_sinf_store(uint64_t itemId, NSString *bundleId, NSData *sinf) {
+    if (!sinf || sinf.length < 64 || sinf.length > 65536) return;
+    NSData *cp = [sinf copy];
+    pthread_mutex_lock(&gBuyCapMu);
+    if (!gSinfByItem) gSinfByItem = [NSMutableDictionary dictionary];
+    if (!gSinfByBundle) gSinfByBundle = [NSMutableDictionary dictionary];
+    if (itemId > 0ULL) gSinfByItem[@(itemId)] = cp;
+    if (bundleId.length > 0) gSinfByBundle[bundleId] = cp;
+    pthread_mutex_unlock(&gBuyCapMu);
+    if (itemId > 0ULL) {
+        char path[128], tmp[160];
+        snprintf(path, sizeof(path), "/private/var/tmp/fuxi_sinf_%llu.bin", (unsigned long long)itemId);
+        snprintf(tmp, sizeof(tmp), "%s.tmp.%d", path, (int)getpid());
+        int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0600);
+        if (fd >= 0) {
+            ssize_t w = write(fd, cp.bytes, cp.length);
+            close(fd);
+            if (w == (ssize_t)cp.length) {
+                (void)rename(tmp, path);
+            } else {
+                (void)unlink(tmp);
+            }
+        }
+    }
+}
+
+static NSData *fuxi_sinf_load(uint64_t itemId, NSString *bundleId, const char **srcOut) {
+    if (srcOut) *srcOut = "none";
+    pthread_mutex_lock(&gBuyCapMu);
+    NSData *found = (itemId > 0ULL) ? gSinfByItem[@(itemId)] : nil;
+    if (found.length >= 64) {
+        pthread_mutex_unlock(&gBuyCapMu);
+        if (srcOut) *srcOut = "mem_item";
+        return found;
+    }
+    if (bundleId.length > 0) {
+        found = gSinfByBundle[bundleId];
+        if (found.length >= 64) {
+            pthread_mutex_unlock(&gBuyCapMu);
+            if (srcOut) *srcOut = "mem_bid";
+            return found;
+        }
+    }
+    pthread_mutex_unlock(&gBuyCapMu);
+    if (itemId > 0ULL) {
+        char path[128];
+        snprintf(path, sizeof(path), "/private/var/tmp/fuxi_sinf_%llu.bin", (unsigned long long)itemId);
+        NSData *disk = [NSData dataWithContentsOfFile:@(path)];
+        if (disk.length >= 64 && disk.length <= 65536) {
+            if (srcOut) *srcOut = "disk_tmp";
+            return disk;
+        }
+    }
+    return nil;
+}
+
+static void fuxi_set_hdr_ci(NSMutableDictionary<NSString *, NSString *> *hdrs, NSString *key, NSString *val) {
+    if (!hdrs || !key || val.length == 0) return;
+    NSString *existing = nil;
+    for (NSString *k in hdrs) {
+        if ([k caseInsensitiveCompare:key] == NSOrderedSame) {
+            existing = k;
+            break;
+        }
+    }
+    if (existing) [hdrs removeObjectForKey:existing];
+    hdrs[key] = val;
+}
+
+static BOOL fuxi_fetch_variant_b_asset(uint64_t itemId, uint64_t evid,
+                                       NSString **urlOut, uint64_t *fileSizeOut, uint64_t *uncompOut,
+                                       NSArray<NSString *> **hashesOut, uint32_t *chunkSizeOut, NSData **sinfOut) {
+    NSString *buyURL = nil;
+    NSDictionary<NSString *, NSString *> *buyHdrs = nil;
+    NSDictionary *buyBody = nil;
+    pthread_mutex_lock(&gBuyCapMu);
+    buyURL = gWinBuyURL;
+    buyHdrs = gWinBuyHdrs;
+    buyBody = gWinBuyBody;
+    pthread_mutex_unlock(&gBuyCapMu);
+    if (!buyURL.length || !buyBody.count) return NO;
+
+    NSString *itemStr = [NSString stringWithFormat:@"%llu", (unsigned long long)itemId];
+    NSString *evidStr = (evid > 0ULL) ? [NSString stringWithFormat:@"%llu", (unsigned long long)evid] : nil;
+
+    NSString *pricingTries[2] = { @"STDRDL", nil };
+    NSString *corrSuf[2] = { @".r1", @".r2" };
+    for (int pass = 0; pass < 2; ++pass) {
+        NSMutableDictionary *body = [buyBody mutableCopy];
+        if (!body[@"salableAdamId"]) body[@"salableAdamId"] = itemStr;
+        if (pricingTries[pass].length > 0) body[@"pricingParameters"] = pricingTries[pass];
+        body[@"needDiv"] = @"0";
+        if (evidStr.length > 0 && !body[@"appExtVrsId"] && !body[@"externalVersionId"]) {
+            body[@"appExtVrsId"] = evidStr;
+        }
+        if (body[@"mtEventTime"] != nil) {
+            struct timeval tv;
+            gettimeofday(&tv, NULL);
+            unsigned long long ms = (unsigned long long)tv.tv_sec * 1000ULL + (unsigned long long)(tv.tv_usec / 1000);
+            body[@"mtEventTime"] = [body[@"mtEventTime"] isKindOfClass:NSNumber.class] ? @(ms) : [NSString stringWithFormat:@"%llu", ms];
+        }
+        if ([body[@"clientCorrelationKey"] isKindOfClass:NSString.class]) {
+            NSString *ck = (NSString *)body[@"clientCorrelationKey"];
+            if (ck.length > 0 && ck.length < 120) {
+                body[@"clientCorrelationKey"] = [ck stringByAppendingString:corrSuf[pass]];
+            }
+        }
+
+        NSData *xmlBody = [NSPropertyListSerialization dataWithPropertyList:body format:NSPropertyListXMLFormat_v1_0 options:0 error:nil];
+        if (xmlBody.length == 0) continue;
+
+        NSMutableDictionary<NSString *, NSString *> *hdrs = buyHdrs ? [buyHdrs mutableCopy] : [NSMutableDictionary dictionary];
+        NSDictionary *amd = fuxi_fetch_anisetted_amd();
+        if (amd[@"X-Apple-AMD"]) fuxi_set_hdr_ci(hdrs, @"X-Apple-AMD", amd[@"X-Apple-AMD"]);
+        if (amd[@"X-Apple-AMD-M"]) fuxi_set_hdr_ci(hdrs, @"X-Apple-AMD-M", amd[@"X-Apple-AMD-M"]);
+
+        uint8_t sha20[CC_SHA1_DIGEST_LENGTH];
+        CC_SHA1(xmlBody.bytes, (CC_LONG)xmlBody.length, sha20);
+        NSData *sig = fuxi_sapd_sign([NSData dataWithBytes:sha20 length:sizeof(sha20)]);
+        if (sig.length > 0) {
+            fuxi_set_hdr_ci(hdrs, @"X-Apple-ActionSignature", [sig base64EncodedStringWithOptions:0]);
+        }
+
+        NSURL *u = [NSURL URLWithString:buyURL];
+        if (!u) continue;
+        NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:u
+                                                           cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
+                                                       timeoutInterval:15.0];
+        req.HTTPMethod = @"POST";
+        req.HTTPBody = xmlBody;
+        for (NSString *k in hdrs) {
+            NSString *v = hdrs[k];
+            if ([v isKindOfClass:NSString.class] && v.length > 0) {
+                [req setValue:v forHTTPHeaderField:k];
+            }
+        }
+
+        NSURLSessionConfiguration *cfg = [NSURLSessionConfiguration ephemeralSessionConfiguration];
+        cfg.timeoutIntervalForRequest = 15.0;
+        cfg.timeoutIntervalForResource = 20.0;
+        NSURLSession *sess = [NSURLSession sessionWithConfiguration:cfg];
+        __block NSData *respData = nil;
+        __block NSInteger httpCode = 0;
+        dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+        [[sess dataTaskWithRequest:req completionHandler:^(NSData *d, NSURLResponse *r, NSError *e) {
+            (void)e;
+            respData = d;
+            if ([r isKindOfClass:NSHTTPURLResponse.class]) httpCode = [(NSHTTPURLResponse *)r statusCode];
+            dispatch_semaphore_signal(sem);
+        }] resume];
+        dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(20 * NSEC_PER_SEC)));
+        [sess finishTasksAndInvalidate];
+
+        if (httpCode != 200 || respData.length == 0) {
+            os_log_error(gLog, "FuxiStore: VariantB pass=%d item=%llu http=%ld len=%lu",
+                         pass, (unsigned long long)itemId, (long)httpCode, (unsigned long)respData.length);
+            continue;
+        }
+        id pl = [NSPropertyListSerialization propertyListWithData:respData options:0 format:NULL error:nil];
+        NSDictionary *dict = [pl isKindOfClass:NSDictionary.class] ? (NSDictionary *)pl : nil;
+        NSArray *songs = [dict[@"songList"] isKindOfClass:NSArray.class] ? (NSArray *)dict[@"songList"] : nil;
+        NSDictionary *item = (songs.count > 0 && [songs[0] isKindOfClass:NSDictionary.class]) ? (NSDictionary *)songs[0] : nil;
+        if (!item) {
+            os_log_error(gLog, "FuxiStore: VariantB pass=%d item=%llu no songList (failureType=%{public}@)",
+                         pass, (unsigned long long)itemId, dict[@"failureType"] ?: @"");
+            continue;
+        }
+        NSString *assetURL = [item[@"URL"] isKindOfClass:NSString.class] ? (NSString *)item[@"URL"] : nil;
+        id dp1 = item[@"dp-info"] ?: item[@"dp_info"];
+        NSUInteger dpLen = [dp1 isKindOfClass:NSData.class] ? [(NSData *)dp1 length] : ([dp1 isKindOfClass:NSString.class] ? [(NSString *)dp1 length] : 0);
+        if (![assetURL hasPrefix:@"https://"] || dpLen > 0) {
+            os_log_error(gLog, "FuxiStore: VariantB pass=%d item=%llu rejected (url=%d dp=%lu)",
+                         pass, (unsigned long long)itemId, assetURL.length > 0 ? 1 : 0, (unsigned long)dpLen);
+            continue;
+        }
+
+        uint64_t fsz = 0, uncomp = 0;
+        NSDictionary *ai = [item[@"asset-info"] isKindOfClass:NSDictionary.class] ? (NSDictionary *)item[@"asset-info"] : nil;
+        if (ai) {
+            fsz = fuxi_obj_u64(ai[@"file-size"]);
+            uncomp = fuxi_obj_u64(ai[@"uncompressedSize"]) ?: fuxi_obj_u64(ai[@"uncompressed-size"]);
+        }
+        if (!uncomp) uncomp = fuxi_obj_u64(item[@"uncompressedSize"]) ?: fuxi_obj_u64(item[@"uncompressed-size"]);
+
+        NSArray<NSString *> *hashes = nil;
+        uint32_t csz = 0;
+        NSDictionary *chunks = [item[@"chunks"] isKindOfClass:NSDictionary.class] ? (NSDictionary *)item[@"chunks"] : nil;
+        if (chunks) {
+            uint64_t rawCsz = fuxi_obj_u64(chunks[@"chunkSize"]);
+            NSArray *hArr = [chunks[@"hashes"] isKindOfClass:NSArray.class] ? (NSArray *)chunks[@"hashes"] : nil;
+            if (rawCsz > 0 && rawCsz <= UINT32_MAX && hArr.count > 0) {
+                csz = (uint32_t)rawCsz;
+                hashes = hArr;
+            }
+        }
+        NSData *sinf = nil;
+        NSArray *sinfs = [item[@"sinfs"] isKindOfClass:NSArray.class] ? (NSArray *)item[@"sinfs"] : nil;
+        for (id se in sinfs) {
+            if ([se isKindOfClass:NSDictionary.class]) {
+                id sd = ((NSDictionary *)se)[@"sinf"];
+                if ([sd isKindOfClass:NSData.class] && [(NSData *)sd length] > 0) {
+                    sinf = (NSData *)sd;
+                    break;
+                }
+            }
+        }
+        if (urlOut) *urlOut = assetURL;
+        if (fileSizeOut) *fileSizeOut = fsz;
+        if (uncompOut) *uncompOut = uncomp;
+        if (hashesOut) *hashesOut = hashes;
+        if (chunkSizeOut) *chunkSizeOut = csz;
+        if (sinfOut) *sinfOut = sinf;
+        return YES;
+    }
+    return NO;
+}
+
+static void fuxi_app_install_dl_main(id self, SEL _cmd, id handler) {
+    if (tInAppDlHook == 0 && self) {
+        tInAppDlHook++;
+        @autoreleasepool {
+            id pkg = fuxi_ivar_obj(self, "_package");
+            id install = fuxi_ivar_obj(self, "_install");
+            id pkgPropsObj = fuxi_ivar_obj(pkg, "_propertyValues");
+            id instPropsObj = fuxi_ivar_obj(install, "_propertyValues");
+            if ([pkgPropsObj isKindOfClass:NSDictionary.class] && [instPropsObj isKindOfClass:NSDictionary.class]) {
+                NSDictionary *pkgProps = (NSDictionary *)pkgPropsObj;
+                NSDictionary *instProps = (NSDictionary *)instPropsObj;
+                id dpObj = pkgProps[@"dp_info"];
+                NSUInteger dpLen = [dpObj isKindOfClass:NSData.class] ? [(NSData *)dpObj length] : 0;
+                uint64_t itemId = fuxi_obj_u64(instProps[@"item_id"]) ?: fuxi_obj_u64(instProps[@"adam_id"]);
+                if (dpLen > 0 && itemId > 0ULL) {
+                    uint64_t evid = fuxi_obj_u64(instProps[@"evid"]) ?: fuxi_obj_u64(pkgProps[@"evid"]);
+                    NSString *assetURL = nil;
+                    uint64_t fsz = 0, uncomp = 0;
+                    NSArray<NSString *> *hashes = nil;
+                    uint32_t csz = 0;
+                    NSData *sinf = nil;
+                    if (fuxi_fetch_variant_b_asset(itemId, evid, &assetURL, &fsz, &uncomp, &hashes, &csz, &sinf)) {
+                        NSURL *newURL = [NSURL URLWithString:assetURL];
+                        if (newURL) {
+                            NSMutableDictionary *mut = [pkgPropsObj isKindOfClass:NSMutableDictionary.class]
+                                ? (NSMutableDictionary *)pkgPropsObj : [pkgProps mutableCopy];
+                            uint64_t oldDisk = fuxi_obj_u64(mut[@"disk_usage"]);
+                            uint64_t estDisk = uncomp ?: (fsz ? fsz * 2ULL : oldDisk);
+                            uint64_t newDisk = (estDisk > oldDisk) ? estDisk : oldDisk;
+                            mut[@"package_url"] = newURL;
+                            [mut removeObjectForKey:@"dp_info"];
+                            [mut removeObjectForKey:@"clear_hash_array"];
+                            [mut removeObjectForKey:@"data_promise_id"];
+                            [mut removeObjectForKey:@"variant_id"];
+                            [mut removeObjectForKey:@"bytes_offset"];
+                            [mut removeObjectForKey:@"bytes_remaining"];
+                            [mut removeObjectForKey:@"delta_algorithm"];
+                            mut[@"compression"] = @0;
+                            mut[@"streaming_zip"] = @0;
+                            if (fsz > 0ULL) mut[@"bytes_total"] = @(fsz); else [mut removeObjectForKey:@"bytes_total"];
+                            if (newDisk > 0ULL) mut[@"disk_usage"] = @(newDisk);
+                            if (hashes.count > 0 && csz > 0u) {
+                                mut[@"hash_array"] = hashes;
+                                mut[@"hash_size"] = @(csz);
+                                mut[@"hash_type"] = @1;
+                            } else {
+                                [mut removeObjectForKey:@"hash_array"];
+                                [mut removeObjectForKey:@"hash_size"];
+                                [mut removeObjectForKey:@"hash_type"];
+                            }
+                            if (sinf.length > 0) {
+                                mut[@"sinf"] = sinf;
+                                NSString *bid = [instProps[@"bundle_id"] isKindOfClass:NSString.class] ? (NSString *)instProps[@"bundle_id"] : nil;
+                                fuxi_sinf_store(itemId, bid, sinf);
+                            }
+                            if (mut != pkgPropsObj) {
+                                Class pkgCls = object_getClass(pkg);
+                                Ivar pvIv = pkgCls ? class_getInstanceVariable(pkgCls, "_propertyValues") : NULL;
+                                if (pvIv) object_setIvar(pkg, pvIv, mut);
+                            }
+                            os_log_error(gLog, "FuxiStore: VariantB plaintext IPA rewrite OK item=%llu bytes=%llu sinf=%lu",
+                                         (unsigned long long)itemId, (unsigned long long)fsz, (unsigned long)sinf.length);
+                        }
+                    }
+                }
+            }
+        }
+        tInAppDlHook--;
+    }
+    if (gOrigAppDlMain) ((void (*)(id, SEL, id))gOrigAppDlMain)(self, _cmd, handler);
+}
+
+static void fuxi_app_install_inst_main(id self, SEL _cmd) {
+    if (tInAppInstHook == 0 && self) {
+        tInAppInstHook++;
+        @autoreleasepool {
+            id pkg = fuxi_ivar_obj(self, "_package");
+            id install = fuxi_ivar_obj(self, "_install");
+            id pkgPropsObj = fuxi_ivar_obj(pkg, "_propertyValues");
+            id instPropsObj = fuxi_ivar_obj(install, "_propertyValues");
+            if ([pkgPropsObj isKindOfClass:NSDictionary.class] && [instPropsObj isKindOfClass:NSDictionary.class]) {
+                NSDictionary *instProps = (NSDictionary *)instPropsObj;
+                uint64_t itemId = fuxi_obj_u64(instProps[@"item_id"]) ?: fuxi_obj_u64(instProps[@"adam_id"]);
+                NSString *bid = [instProps[@"bundle_id"] isKindOfClass:NSString.class] ? (NSString *)instProps[@"bundle_id"] : nil;
+                const char *src = "none";
+                NSData *sinf = fuxi_sinf_load(itemId, bid, &src);
+                if (sinf.length >= 64) {
+                    NSMutableDictionary *mut = [pkgPropsObj isKindOfClass:NSMutableDictionary.class]
+                        ? (NSMutableDictionary *)pkgPropsObj : [(NSDictionary *)pkgPropsObj mutableCopy];
+                    mut[@"sinf"] = sinf;
+                    [mut removeObjectForKey:@"dp_info"];
+                    if (mut != pkgPropsObj) {
+                        Class pkgCls = object_getClass(pkg);
+                        Ivar pvIv = pkgCls ? class_getInstanceVariable(pkgCls, "_propertyValues") : NULL;
+                        if (pvIv) object_setIvar(pkg, pvIv, mut);
+                    }
+                    os_log_error(gLog, "FuxiStore: AppInstallInstallTask injected VariantB SINF item=%llu len=%lu src=%{public}s",
+                                 (unsigned long long)itemId, (unsigned long)sinf.length, src);
+                }
+            }
+        }
+        tInAppInstHook--;
+    }
+    if (gOrigAppInstMain) ((void (*)(id, SEL))gOrigAppInstMain)(self, _cmd);
+}
+
+static BOOL fuxi_mi_validate_sinf(id self, SEL _cmd, NSError *__autoreleasing *err) {
+    NSError *localErr = nil;
+    BOOL ok = gOrigMiValidateSinf ? ((BOOL (*)(id, SEL, NSError *__autoreleasing *))gOrigMiValidateSinf)(self, _cmd, &localErr) : NO;
+    if (ok) {
+        if (err) *err = localErr;
+        return YES;
+    }
+    if (localErr && [localErr.domain isEqualToString:@"MIInstallerErrorDomain"] &&
+        (localErr.code == 120 || localErr.code == 174)) {
+        os_log_error(gLog, "FuxiInstalld: bypassed MIExecutableBundle validateSinfWithError code=%ld", (long)localErr.code);
+        if (err) *err = nil;
+        return YES;
+    }
+    if (err) *err = localErr;
+    return NO;
+}
+
+static NSString *fuxi_mi_resolve_app_path(id installable) {
+    @try {
+        id bc = [installable respondsToSelector:sel_registerName("bundleContainer")]
+            ? ((id (*)(id, SEL))objc_msgSend)(installable, sel_registerName("bundleContainer")) : nil;
+        id bun = [installable respondsToSelector:sel_registerName("bundle")]
+            ? ((id (*)(id, SEL))objc_msgSend)(installable, sel_registerName("bundle")) : nil;
+        NSURL *u = nil;
+        if (bun && [bun respondsToSelector:sel_registerName("bundleURL")]) {
+            u = ((id (*)(id, SEL))objc_msgSend)(bun, sel_registerName("bundleURL"));
+        }
+        if ((!u || !u.path.length) && bc && [bc respondsToSelector:sel_registerName("containerURL")]) {
+            NSURL *cu = ((id (*)(id, SEL))objc_msgSend)(bc, sel_registerName("containerURL"));
+            NSString *cpath = cu.path;
+            if (cpath.length > 0) {
+                NSArray<NSString *> *entries = [[NSFileManager defaultManager] contentsOfDirectoryAtPath:cpath error:nil];
+                for (NSString *e in entries) {
+                    if ([e.lowercaseString hasSuffix:@".app"]) {
+                        return [cpath stringByAppendingPathComponent:e];
+                    }
+                }
+            }
+        }
+        if (u.path.length > 0 && [u.path.lowercaseString hasSuffix:@".app"]) {
+            return u.path;
+        }
+    } @catch (NSException *ex) {}
+    return nil;
+}
+
+static BOOL fuxi_mi_finalize_install(id self, SEL _cmd, NSError *__autoreleasing *err) {
+    BOOL ok = gOrigMiFinalizeInstall ? ((BOOL (*)(id, SEL, NSError *__autoreleasing *))gOrigMiFinalizeInstall)(self, _cmd, err) : NO;
+    if (ok && access("/private/var/db/fuxi-fairplay/.fpdec_armed", F_OK) == 0) {
+        @autoreleasepool {
+            NSString *appPath = fuxi_mi_resolve_app_path(self);
+            if (appPath.length > 0 &&
+                ([appPath hasPrefix:@"/private/var/containers/Bundle/Application/"] ||
+                 [appPath hasPrefix:@"/var/containers/Bundle/Application/"])) {
+                NSData *reqJson = [NSJSONSerialization dataWithJSONObject:@{ @"bundle": appPath } options:0 error:nil];
+                if (reqJson.length > 0) {
+                    int st = 0, e = 0;
+                    NSData *resp = fuxi_http_request_raw("127.0.0.1", 6969, "POST", "/v1/fairplay/decrypt", reqJson, 2000, 60, &st, &e);
+                    NSString *respStr = resp.length ? [[NSString alloc] initWithData:resp encoding:NSUTF8StringEncoding] : @"";
+                    os_log_error(gLog, "FuxiInstalld: sync fpdec bundle=%{public}@ http=%d err=%d resp=%{public}@",
+                                 appPath, st, e, respStr ?: @"");
+                }
+            }
+        }
+    }
+    return ok;
+}
 
 static void fuxi_image_added(const struct mach_header *mh, intptr_t slide) {
     (void)mh;
@@ -2914,6 +3448,8 @@ __attribute__((constructor)) static void fuxi_appleid_init(void) {
         gRoles = kRoleMescal;
     } else if (!strcmp(prog, "ind") || !strcmp(prog, "familycircled") || !strcmp(prog, "cloudd")) {
         gRoles = kRoleKeychain | kRoleAbsinthe | kRoleAnisette;
+    } else if (!strcmp(prog, "installd")) {
+        gRoles = kRoleInstalld;
     }
     if (gRoles != kRoleNone) {
         os_log_error(gLog, "FuxiAppleID: loaded in %{public}s roles=0x%x", prog, gRoles);

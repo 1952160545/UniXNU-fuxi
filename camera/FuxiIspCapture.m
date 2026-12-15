@@ -793,6 +793,14 @@ static CVPixelBufferRef fuxi_create_filled_pixel_buffer(FuxiStreamStorage *st,
                 size_t yStride = CVPixelBufferGetBytesPerRowOfPlane(pb, 0);
                 uint8_t *uvPlane = (uint8_t *)CVPixelBufferGetBaseAddressOfPlane(pb, 1);
                 size_t uvStride = CVPixelBufferGetBytesPerRowOfPlane(pb, 1);
+                if (!yPlane || yStride < actualW) {
+                    static uint32_t sStrideWarn = 0;
+                    if (__atomic_fetch_add(&sStrideWarn, 1u, __ATOMIC_RELAXED) < 8u) {
+                        fuxi_cam_log("stream(%s) WARN planar fill skipped fmt=0x%08x %ux%u yPlane=%p yStride=%zu uvStride=%zu",
+                                     st->isFront ? "Front-IMG" : "Back-BLUE",
+                                     (unsigned)actualFmt, actualW, actualH, yPlane, yStride, uvStride);
+                    }
+                }
                 if (fuxi_camera_is_10bit_biplanar(actualFmt)) {
                     fuxi_camera_fill_nv12_10bit(yPlane, yStride, uvPlane, uvStride,
                                                 actualW, actualH, actualFmt, st->isFront ? 1 : 0);
@@ -972,19 +980,20 @@ static void fuxi_deliver_frame(FuxiStreamStorage *st, bool stillOnly, NSDictiona
                 delivered = true;
                 uint64_t n = __atomic_add_fetch(&st->framesSent, 1ULL, __ATOMIC_RELAXED);
                 uint64_t sn = stillOnly ? 0ULL : __atomic_add_fetch(&st->startFramesSent, 1ULL, __ATOMIC_RELAXED);
-                if (stillOnly || sn == 1ULL || (sn % 300ULL) == 0ULL) {
+                if (stillOnly || sn == 1ULL || sn == 15ULL || (sn % 300ULL) == 0ULL) {
                     uint8_t b0 = (uint8_t)((pbFmt >> 24) & 0xffu);
                     uint8_t b1 = (uint8_t)((pbFmt >> 16) & 0xffu);
                     uint8_t b2 = (uint8_t)((pbFmt >> 8) & 0xffu);
                     uint8_t b3 = (uint8_t)(pbFmt & 0xffu);
-                    fuxi_cam_log("stream(%s) delivered frame #%llu (sess=%llu) out=%s still=%d fmt=%c%c%c%c %ux%u planar=%d/%lu pool=%d",
-                                 st->isFront ? "Front-WHITE" : "Back-BLUE",
+                    fuxi_cam_log("stream(%s) delivered frame #%llu (sess=%llu) out=%s still=%d fmt=%c%c%c%c(0x%08x) %ux%u planar=%d/%lu pool=%d",
+                                 st->isFront ? "Front-IMG" : "Back-BLUE",
                                  (unsigned long long)n, (unsigned long long)sn,
                                  outID.UTF8String ?: "?", stillOnly ? 1 : 0,
                                  (b0 >= 32 && b0 < 127) ? (char)b0 : '?',
                                  (b1 >= 32 && b1 < 127) ? (char)b1 : '?',
                                  (b2 >= 32 && b2 < 127) ? (char)b2 : '?',
                                  (b3 >= 32 && b3 < 127) ? (char)b3 : '?',
+                                 (unsigned)pbFmt,
                                  pbW, pbH, pbPlanar, pbPlanes, pool != NULL ? 1 : 0);
                 }
                 if (stillOnly && pool) {

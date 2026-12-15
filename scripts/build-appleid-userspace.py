@@ -39,6 +39,8 @@ def main():
     parser.add_argument('target', choices=('ios27', 'ios', 'macos27'))
     parser.add_argument('--absinthe-relay', default='', help='Optional Mac/PC Absinthe relay host[:port] written to etc/absinthe-relay.txt')
     parser.add_argument('--anisetted-bin', type=Path, default=None, help='Prebuilt arm64e fuxi-anisetted executable (Redwood pure C++20 apple-auth)')
+    parser.add_argument('--sapd-bin', type=Path, default=None, help='Optional prebuilt arm64 fuxi-sapd executable (on-device FairPlay SAP Mescal signer)')
+    parser.add_argument('--fp-engines-dir', type=Path, default=None, help='Optional directory containing libCoreFP.so / libstoreapi.so for fuxi-sapd')
     args = parser.parse_args()
 
     out = args.output.resolve()
@@ -148,6 +150,71 @@ def main():
         job_path.write_bytes(plistlib.dumps(job))
         directories['daemons'] = 'daemons'
         files['daemons/org.unixnu.fuxi.anisetted.plist'] = hashlib.sha256(job_path.read_bytes()).hexdigest()
+
+    if args.sapd_bin is not None:
+        sap_src = args.sapd_bin.expanduser().resolve()
+        if not sap_src.is_file():
+            raise SystemExit(f'Missing fuxi-sapd binary: {sap_src}')
+        bin_dir = out / 'bin'
+        bin_dir.mkdir(parents=True, exist_ok=True)
+        sap_dst = bin_dir / 'fuxi-sapd'
+        shutil.copy2(sap_src, sap_dst)
+        sap_dst.chmod(0o755)
+        sap_ent = out / 'sapd-entitlements.plist'
+        sap_ent.write_bytes(plistlib.dumps({
+            'com.apple.private.security.no-container': True,
+            'dynamic-codesigning': True,
+            'com.apple.security.cs.allow-jit': True,
+            'com.apple.security.cs.allow-unsigned-executable-memory': True,
+        }))
+        subprocess.run([
+            'codesign', '--force', '--sign', '-', '--pagesize', '4096',
+            '--identifier', 'org.unixnu.fuxi.sapd',
+            '--entitlements', str(sap_ent),
+            str(sap_dst),
+        ], check=True)
+        subprocess.run(['codesign', '--verify', '--strict', str(sap_dst)], check=True)
+        cdhashes['fuxi-sapd'] = cdhash_of(sap_dst)
+        directories['wifi-bin'] = 'bin'
+        files['bin/fuxi-sapd'] = hashlib.sha256(sap_dst.read_bytes()).hexdigest()
+
+        daemons_dir = out / 'daemons'
+        daemons_dir.mkdir(parents=True, exist_ok=True)
+        sap_job = {
+            'Label': 'org.unixnu.fuxi.sapd',
+            'ProgramArguments': [
+                '/usr/libexec/fuxi-sapd',
+                '--lib-dir', '/private/var/ngpu/fp-engines',
+                '--state-dir', '/private/var/db/fuxi-redwood-adi',
+                '--port', '8099',
+            ],
+            'RunAtLoad': True,
+            'KeepAlive': True,
+            'EnablePressuredExit': False,
+            'ProcessType': 'Adaptive',
+            'JetsamProperties': {
+                'ActiveSoftMemoryLimit': 96,
+                'InactiveHardMemoryLimit': 64,
+                'JetsamMemoryLimit': 96,
+                'JetsamPriority': 100,
+            },
+            'ThrottleInterval': 5,
+            'UserName': 'root',
+        }
+        sap_job_path = daemons_dir / 'org.unixnu.fuxi.sapd.plist'
+        sap_job_path.write_bytes(plistlib.dumps(sap_job))
+        directories['daemons'] = 'daemons'
+        files['daemons/org.unixnu.fuxi.sapd.plist'] = hashlib.sha256(sap_job_path.read_bytes()).hexdigest()
+
+    if args.fp_engines_dir is not None:
+        eng_src = args.fp_engines_dir.expanduser().resolve()
+        if not eng_src.is_dir():
+            raise SystemExit(f'Missing fp-engines directory: {eng_src}')
+        eng_dst = out / 'fp-engines'
+        shutil.copytree(eng_src, eng_dst)
+        directories['fp-engines'] = 'fp-engines'
+        for p in sorted(x for x in eng_dst.rglob('*') if x.is_file()):
+            files[f'fp-engines/{p.relative_to(eng_dst).as_posix()}'] = hashlib.sha256(p.read_bytes()).hexdigest()
 
     report = {
         'built': True,

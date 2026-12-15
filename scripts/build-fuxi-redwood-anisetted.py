@@ -246,6 +246,9 @@ def main() -> None:
     src = DEVICE / 'package/fuxi-anisetted.mm'
     if not src.is_file():
         raise SystemExit(f'Missing {src}')
+    fpdec_src = DEVICE / 'package/fuxi_fpdec.c'
+    if not fpdec_src.is_file():
+        raise SystemExit(f'Missing {fpdec_src}')
 
     sdk = subprocess.check_output(['xcrun', '--sdk', 'iphoneos', '--show-sdk-path'], text=True).strip()
     aa_lib, mbed_lib, aa_inc, mbed_inc = ensure_static_deps(
@@ -254,6 +257,18 @@ def main() -> None:
 
     out = args.output.expanduser().resolve()
     out.parent.mkdir(parents=True, exist_ok=True)
+    fpdec_obj = out.parent / 'fuxi_fpdec.o'
+    subprocess.run([
+        'xcrun', 'clang',
+        '-target', 'arm64e-apple-ios27.0',
+        '-isysroot', sdk,
+        '-std=c11', '-O2', '-g0',
+        '-Wall', '-Wextra', '-Wno-unused-function',
+        '-DFUXI_FPDEC_LIBRARY_ONLY',
+        f'-I{DEVICE / "package"}',
+        '-c', str(fpdec_src),
+        '-o', str(fpdec_obj),
+    ], check=True)
     subprocess.run([
         'xcrun', 'clang++',
         '-target', 'arm64e-apple-ios27.0',
@@ -261,13 +276,15 @@ def main() -> None:
         '-std=c++20', '-O2', '-g0', '-fobjc-arc',
         '-Wall', '-Wextra', '-Wno-unused-function',
         '-DAPPLE_AUTH_STATIC_DEFINE',
+        f'-I{DEVICE / "package"}',
         f'-I{aa_inc}',
         f'-I{mbed_inc}',
-        str(src), str(aa_lib), str(mbed_lib),
+        str(src), str(fpdec_obj), str(aa_lib), str(mbed_lib),
         '-framework', 'Foundation',
         '-framework', 'Security',
         '-o', str(out),
     ], check=True)
+    fpdec_obj.unlink(missing_ok=True)
     out.chmod(0o755)
     lipo = subprocess.check_output(['lipo', '-info', str(out)], text=True).strip()
     print(f'Built {out}: {lipo}')

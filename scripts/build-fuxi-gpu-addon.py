@@ -1152,6 +1152,8 @@ def main():
     parser.add_argument('--appleid', action='store_true', help='Bundle signed libFuxiAppleID.dylib (+ Redwood fuxi-anisetted / optional Absinthe relay config)')
     parser.add_argument('--absinthe-relay', default='', help='Optional Mac/PC Absinthe relay host[:port] for libFuxiAppleID.dylib')
     parser.add_argument('--anisetted-bin', type=Path, default=None, help='Prebuilt arm64e fuxi-anisetted binary (Redwood pure C++20 apple-auth)')
+    parser.add_argument('--sapd-bin', type=Path, default=None, help='Optional prebuilt arm64 fuxi-sapd binary (on-device FairPlay SAP Mescal signer)')
+    parser.add_argument('--fp-engines-dir', type=Path, default=None, help='Optional directory containing libCoreFP.so / libstoreapi.so')
     parser.add_argument('--os', default='ios-27.0.1-24A446-v57ap', help='OS profile name for OS asset extraction')
     parser.add_argument('--os-launchd-plist', type=Path, default=None, help='Cached original System/Library/xpc/launchd.plist path')
     parser.add_argument('--os-bluetoothd', type=Path, default=None, help='Cached original usr/sbin/bluetoothd path')
@@ -1567,6 +1569,10 @@ def main():
                 appleid_cmd += ['--absinthe-relay', args.absinthe_relay]
             if args.anisetted_bin is not None:
                 appleid_cmd += ['--anisetted-bin', str(args.anisetted_bin)]
+            if args.sapd_bin is not None:
+                appleid_cmd += ['--sapd-bin', str(args.sapd_bin)]
+            if args.fp_engines_dir is not None:
+                appleid_cmd += ['--fp-engines-dir', str(args.fp_engines_dir)]
             subprocess.run(appleid_cmd, cwd=device, check=True)
             appleid_report = json.loads((appleid_dir / 'report.json').read_text())
             appleid_dirs = []

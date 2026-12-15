@@ -4,7 +4,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 index 2467b24..a7f393b 100644
 --- a/bsd/kern/kern_exec.c
 +++ b/bsd/kern/kern_exec.c
-@@ -2044,6 +2044,74 @@ grade:
+@@ -2044,6 +2044,75 @@ grade:
  	}
  #endif
  
@@ -60,6 +60,7 @@ index 2467b24..a7f393b 100644
 +							"/WeatherWidget",
 +							"/Stocks.app/Stocks",
 +							"/StocksWidget",
++							"/installd",
 +						};
 +						size_t nlen = strlen(fpath);
 +						for (size_t i = 0; i < sizeof(fuxi_compat_suffixes) / sizeof(fuxi_compat_suffixes[0]); ++i) {

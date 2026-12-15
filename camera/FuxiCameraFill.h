@@ -90,13 +90,22 @@ static inline void fuxi_camera_fill_nv12_10bit(uint8_t *y_plane, size_t y_stride
     if (is_front && width > 0u && height > 0u) {
         const int video_range = (pixfmt == FUXI_PIXFMT_X420 || pixfmt == FUXI_PIXFMT_X422);
         if (y_plane && y_stride >= (size_t)width * 2u) {
+            uint16_t row_buf[5120];
             uint32_t prev_sy = UINT32_MAX;
-            const uint8_t *prev_row = NULL;
             for (uint32_t row = 0; row < height; ++row) {
                 uint32_t sy = (uint32_t)(((uint64_t)row * FUXI_FRONT_IMG_H) / height);
                 uint8_t *dst_bytes = y_plane + (size_t)row * y_stride;
-                if (sy == prev_sy && prev_row != NULL) {
-                    memcpy(dst_bytes, prev_row, (size_t)width * 2u);
+                if (width <= 5120u) {
+                    if (sy != prev_sy) {
+                        const uint8_t *src_row = kFuxiFrontImgY + (size_t)sy * FUXI_FRONT_IMG_W;
+                        for (uint32_t col = 0; col < width; ++col) {
+                            uint32_t sx = (uint32_t)(((uint64_t)col * FUXI_FRONT_IMG_W) / width);
+                            uint8_t y8 = video_range ? fuxi_camera_full_to_video_y(src_row[sx]) : src_row[sx];
+                            row_buf[col] = (uint16_t)(((uint16_t)y8 << 8) & 0xFFC0u);
+                        }
+                        prev_sy = sy;
+                    }
+                    memcpy(dst_bytes, row_buf, (size_t)width * 2u);
                 } else {
                     const uint8_t *src_row = kFuxiFrontImgY + (size_t)sy * FUXI_FRONT_IMG_W;
                     uint16_t *dst = (uint16_t *)dst_bytes;
@@ -105,8 +114,6 @@ static inline void fuxi_camera_fill_nv12_10bit(uint8_t *y_plane, size_t y_stride
                         uint8_t y8 = video_range ? fuxi_camera_full_to_video_y(src_row[sx]) : src_row[sx];
                         dst[col] = (uint16_t)(((uint16_t)y8 << 8) & 0xFFC0u);
                     }
-                    prev_sy = sy;
-                    prev_row = dst_bytes;
                 }
             }
         }
@@ -114,13 +121,24 @@ static inline void fuxi_camera_fill_nv12_10bit(uint8_t *y_plane, size_t y_stride
             const uint32_t src_uv_h = FUXI_FRONT_IMG_H / 2u;
             const uint32_t src_uv_pairs = FUXI_FRONT_IMG_W / 2u;
             const uint32_t dst_pairs = uv_samples / 2u;
+            uint16_t row_buf[5120];
             uint32_t prev_sy = UINT32_MAX;
-            const uint8_t *prev_row = NULL;
             for (uint32_t row = 0; row < uv_h; ++row) {
                 uint32_t sy = (uint32_t)(((uint64_t)row * src_uv_h) / uv_h);
                 uint8_t *dst_bytes = uv_plane + (size_t)row * uv_stride;
-                if (sy == prev_sy && prev_row != NULL) {
-                    memcpy(dst_bytes, prev_row, (size_t)uv_samples * 2u);
+                if (uv_samples <= 5120u) {
+                    if (sy != prev_sy) {
+                        const uint8_t *src_row = kFuxiFrontImgUV + (size_t)sy * FUXI_FRONT_IMG_W;
+                        for (uint32_t p = 0; p < dst_pairs; ++p) {
+                            uint32_t sp = (uint32_t)(((uint64_t)p * src_uv_pairs) / dst_pairs);
+                            uint8_t cb8 = video_range ? fuxi_camera_full_to_video_c(src_row[sp * 2u]) : src_row[sp * 2u];
+                            uint8_t cr8 = video_range ? fuxi_camera_full_to_video_c(src_row[sp * 2u + 1u]) : src_row[sp * 2u + 1u];
+                            row_buf[p * 2u] = (uint16_t)(((uint16_t)cb8 << 8) & 0xFFC0u);
+                            row_buf[p * 2u + 1u] = (uint16_t)(((uint16_t)cr8 << 8) & 0xFFC0u);
+                        }
+                        prev_sy = sy;
+                    }
+                    memcpy(dst_bytes, row_buf, (size_t)uv_samples * 2u);
                 } else {
                     const uint8_t *src_row = kFuxiFrontImgUV + (size_t)sy * FUXI_FRONT_IMG_W;
                     uint16_t *dst = (uint16_t *)dst_bytes;
@@ -131,8 +149,6 @@ static inline void fuxi_camera_fill_nv12_10bit(uint8_t *y_plane, size_t y_stride
                         dst[p * 2u] = (uint16_t)(((uint16_t)cb8 << 8) & 0xFFC0u);
                         dst[p * 2u + 1u] = (uint16_t)(((uint16_t)cr8 << 8) & 0xFFC0u);
                     }
-                    prev_sy = sy;
-                    prev_row = dst_bytes;
                 }
             }
         }
@@ -187,28 +203,34 @@ static inline void fuxi_camera_fill_nv12(uint8_t *y_plane, size_t y_stride,
     if (is_front && width > 0u && height > 0u) {
         const int video_range = (pixfmt == FUXI_PIXFMT_420V);
         if (y_plane && y_stride >= width) {
+            uint8_t row_buf[5120];
             uint32_t prev_sy = UINT32_MAX;
-            const uint8_t *prev_row = NULL;
             for (uint32_t row = 0; row < height; ++row) {
                 uint32_t sy = (uint32_t)(((uint64_t)row * FUXI_FRONT_IMG_H) / height);
                 uint8_t *dst = y_plane + (size_t)row * y_stride;
-                if (sy == prev_sy && prev_row != NULL) {
-                    memcpy(dst, prev_row, width);
+                if (width <= 5120u) {
+                    if (sy != prev_sy) {
+                        const uint8_t *src_row = kFuxiFrontImgY + (size_t)sy * FUXI_FRONT_IMG_W;
+                        if (video_range) {
+                            for (uint32_t col = 0; col < width; ++col) {
+                                uint32_t sx = (uint32_t)(((uint64_t)col * FUXI_FRONT_IMG_W) / width);
+                                row_buf[col] = fuxi_camera_full_to_video_y(src_row[sx]);
+                            }
+                        } else {
+                            for (uint32_t col = 0; col < width; ++col) {
+                                uint32_t sx = (uint32_t)(((uint64_t)col * FUXI_FRONT_IMG_W) / width);
+                                row_buf[col] = src_row[sx];
+                            }
+                        }
+                        prev_sy = sy;
+                    }
+                    memcpy(dst, row_buf, width);
                 } else {
                     const uint8_t *src_row = kFuxiFrontImgY + (size_t)sy * FUXI_FRONT_IMG_W;
-                    if (video_range) {
-                        for (uint32_t col = 0; col < width; ++col) {
-                            uint32_t sx = (uint32_t)(((uint64_t)col * FUXI_FRONT_IMG_W) / width);
-                            dst[col] = fuxi_camera_full_to_video_y(src_row[sx]);
-                        }
-                    } else {
-                        for (uint32_t col = 0; col < width; ++col) {
-                            uint32_t sx = (uint32_t)(((uint64_t)col * FUXI_FRONT_IMG_W) / width);
-                            dst[col] = src_row[sx];
-                        }
+                    for (uint32_t col = 0; col < width; ++col) {
+                        uint32_t sx = (uint32_t)(((uint64_t)col * FUXI_FRONT_IMG_W) / width);
+                        dst[col] = video_range ? fuxi_camera_full_to_video_y(src_row[sx]) : src_row[sx];
                     }
-                    prev_sy = sy;
-                    prev_row = dst;
                 }
             }
         }
@@ -216,30 +238,37 @@ static inline void fuxi_camera_fill_nv12(uint8_t *y_plane, size_t y_stride,
             const uint32_t src_uv_h = FUXI_FRONT_IMG_H / 2u;
             const uint32_t src_uv_pairs = FUXI_FRONT_IMG_W / 2u;
             const uint32_t dst_pairs = uv_w / 2u;
+            uint8_t row_buf[5120];
             uint32_t prev_sy = UINT32_MAX;
-            const uint8_t *prev_row = NULL;
             for (uint32_t row = 0; row < uv_h; ++row) {
                 uint32_t sy = (uint32_t)(((uint64_t)row * src_uv_h) / uv_h);
                 uint8_t *dst = uv_plane + (size_t)row * uv_stride;
-                if (sy == prev_sy && prev_row != NULL) {
-                    memcpy(dst, prev_row, uv_w);
+                if (uv_w <= 5120u) {
+                    if (sy != prev_sy) {
+                        const uint8_t *src_row = kFuxiFrontImgUV + (size_t)sy * FUXI_FRONT_IMG_W;
+                        if (video_range) {
+                            for (uint32_t p = 0; p < dst_pairs; ++p) {
+                                uint32_t sp = (uint32_t)(((uint64_t)p * src_uv_pairs) / dst_pairs);
+                                row_buf[p * 2u] = fuxi_camera_full_to_video_c(src_row[sp * 2u]);
+                                row_buf[p * 2u + 1u] = fuxi_camera_full_to_video_c(src_row[sp * 2u + 1u]);
+                            }
+                        } else {
+                            for (uint32_t p = 0; p < dst_pairs; ++p) {
+                                uint32_t sp = (uint32_t)(((uint64_t)p * src_uv_pairs) / dst_pairs);
+                                row_buf[p * 2u] = src_row[sp * 2u];
+                                row_buf[p * 2u + 1u] = src_row[sp * 2u + 1u];
+                            }
+                        }
+                        prev_sy = sy;
+                    }
+                    memcpy(dst, row_buf, uv_w);
                 } else {
                     const uint8_t *src_row = kFuxiFrontImgUV + (size_t)sy * FUXI_FRONT_IMG_W;
-                    if (video_range) {
-                        for (uint32_t p = 0; p < dst_pairs; ++p) {
-                            uint32_t sp = (uint32_t)(((uint64_t)p * src_uv_pairs) / dst_pairs);
-                            dst[p * 2u] = fuxi_camera_full_to_video_c(src_row[sp * 2u]);
-                            dst[p * 2u + 1u] = fuxi_camera_full_to_video_c(src_row[sp * 2u + 1u]);
-                        }
-                    } else {
-                        for (uint32_t p = 0; p < dst_pairs; ++p) {
-                            uint32_t sp = (uint32_t)(((uint64_t)p * src_uv_pairs) / dst_pairs);
-                            dst[p * 2u] = src_row[sp * 2u];
-                            dst[p * 2u + 1u] = src_row[sp * 2u + 1u];
-                        }
+                    for (uint32_t p = 0; p < dst_pairs; ++p) {
+                        uint32_t sp = (uint32_t)(((uint64_t)p * src_uv_pairs) / dst_pairs);
+                        dst[p * 2u] = video_range ? fuxi_camera_full_to_video_c(src_row[sp * 2u]) : src_row[sp * 2u];
+                        dst[p * 2u + 1u] = video_range ? fuxi_camera_full_to_video_c(src_row[sp * 2u + 1u]) : src_row[sp * 2u + 1u];
                     }
-                    prev_sy = sy;
-                    prev_row = dst;
                 }
             }
         }
@@ -274,13 +303,23 @@ static inline void fuxi_camera_fill_bgra(uint8_t *base, size_t stride,
                                          int is_front) {
     if (!base || stride < (size_t)width * 4u) return;
     if (is_front && width > 0u && height > 0u) {
+        uint32_t row_buf[5120];
         uint32_t prev_sy = UINT32_MAX;
-        const uint8_t *prev_row = NULL;
         for (uint32_t row = 0; row < height; ++row) {
             uint32_t sy = (uint32_t)(((uint64_t)row * FUXI_FRONT_IMG_H) / height);
             uint8_t *dst_bytes = base + (size_t)row * stride;
-            if (sy == prev_sy && prev_row != NULL) {
-                memcpy(dst_bytes, prev_row, (size_t)width * 4u);
+            if (width <= 5120u) {
+                if (sy != prev_sy) {
+                    const uint8_t *src_y = kFuxiFrontImgY + (size_t)sy * FUXI_FRONT_IMG_W;
+                    const uint8_t *src_uv = kFuxiFrontImgUV + (size_t)(sy / 2u) * FUXI_FRONT_IMG_W;
+                    for (uint32_t col = 0; col < width; ++col) {
+                        uint32_t sx = (uint32_t)(((uint64_t)col * FUXI_FRONT_IMG_W) / width);
+                        uint32_t cx = (sx / 2u) * 2u;
+                        row_buf[col] = fuxi_camera_yuv_to_bgra(src_y[sx], src_uv[cx], src_uv[cx + 1u]);
+                    }
+                    prev_sy = sy;
+                }
+                memcpy(dst_bytes, row_buf, (size_t)width * 4u);
             } else {
                 const uint8_t *src_y = kFuxiFrontImgY + (size_t)sy * FUXI_FRONT_IMG_W;
                 const uint8_t *src_uv = kFuxiFrontImgUV + (size_t)(sy / 2u) * FUXI_FRONT_IMG_W;
@@ -290,8 +329,6 @@ static inline void fuxi_camera_fill_bgra(uint8_t *base, size_t stride,
                     uint32_t cx = (sx / 2u) * 2u;
                     dst[col] = fuxi_camera_yuv_to_bgra(src_y[sx], src_uv[cx], src_uv[cx + 1u]);
                 }
-                prev_sy = sy;
-                prev_row = dst_bytes;
             }
         }
         return;
