@@ -997,31 +997,25 @@ static NSURLRequest *fuxi_apply_wire_headers(NSURLRequest *req) {
     return mreq;
 }
 
-static NSURLRequest *fuxi_rewrite_amp_request(NSURLRequest *req);
-
 static NSURLSessionDataTask *fuxi_ns_data_task(id self, SEL _cmd, NSURLRequest *req) {
     NSURLRequest *patched = fuxi_apply_wire_headers(req);
-    if (gRoles & kRoleStoreCatalog) patched = fuxi_rewrite_amp_request(patched);
     return ((NSURLSessionDataTask *(*)(id, SEL, NSURLRequest *))gOrigNsDataTask)(self, _cmd, patched);
 }
 
 static NSURLSessionDataTask *fuxi_ns_data_task_comp(id self, SEL _cmd, NSURLRequest *req,
                                                     void (^completion)(NSData *, NSURLResponse *, NSError *)) {
     NSURLRequest *patched = fuxi_apply_wire_headers(req);
-    if (gRoles & kRoleStoreCatalog) patched = fuxi_rewrite_amp_request(patched);
     return ((NSURLSessionDataTask *(*)(id, SEL, NSURLRequest *, void (^)(NSData *, NSURLResponse *, NSError *)))gOrigNsDataTaskComp)(self, _cmd, patched, completion);
 }
 
 static NSURLSessionDataTask *fuxi_ns_local_data_task(id self, SEL _cmd, NSURLRequest *req) {
     NSURLRequest *patched = fuxi_apply_wire_headers(req);
-    if (gRoles & kRoleStoreCatalog) patched = fuxi_rewrite_amp_request(patched);
     return ((NSURLSessionDataTask *(*)(id, SEL, NSURLRequest *))gOrigNsLocalDataTask)(self, _cmd, patched);
 }
 
 static NSURLSessionDataTask *fuxi_ns_local_data_task_comp(id self, SEL _cmd, NSURLRequest *req,
                                                           void (^completion)(NSData *, NSURLResponse *, NSError *)) {
     NSURLRequest *patched = fuxi_apply_wire_headers(req);
-    if (gRoles & kRoleStoreCatalog) patched = fuxi_rewrite_amp_request(patched);
     return ((NSURLSessionDataTask *(*)(id, SEL, NSURLRequest *, void (^)(NSData *, NSURLResponse *, NSError *)))gOrigNsLocalDataTaskComp)(self, _cmd, patched, completion);
 }
 
@@ -1503,10 +1497,11 @@ static void fuxi_ak_urlsess_req_or_hdrs(id self, SEL _cmd, NSURLSession *sess, N
 }
 
 // ============================================================================
-// App Store Mescal / FairPlay SAP signing via on-device Unicorn x86_64 sapd (127.0.0.1:8099)
+// App Store / Media Services Mescal / FairPlay SAP signing
+// Priority: on-device sapd (127.0.0.1:8099/sign) -> fuxi-anisetted (127.0.0.1:6969/mescal-sign) -> LAN relay
 // ============================================================================
-static IMP gOrigMescalPromise, gOrigMescalSessSign, gOrigMescalSessSignBag, gOrigMescalFpInit, gOrigMescalFpComplete, gOrigMescalFpSign;
-static BOOL gHookedMescalPromise, gHookedMescalSessSign, gHookedMescalSessSignBag, gHookedMescalFpInit, gHookedMescalFpComplete, gHookedMescalFpSign;
+static IMP gOrigMescalPromise, gOrigMescalSync, gOrigMescalSessSign, gOrigMescalSessSignBag, gOrigMescalFpInit, gOrigMescalFpComplete, gOrigMescalFpSign;
+static BOOL gHookedMescalPromise, gHookedMescalSync, gHookedMescalSessSign, gHookedMescalSessSignBag, gHookedMescalFpInit, gHookedMescalFpComplete, gHookedMescalFpSign;
 static IMP gOrigPatFetch;
 static BOOL gHookedPatFetch;
 static IMP gOrigAmsPromiseFinishErr;
@@ -1669,9 +1664,6 @@ static BOOL fuxi_is_interesting_url(NSString *url) {
 }
 
 static id fuxi_ams_sess_data_task(id self, SEL _cmd, NSURLRequest *req) {
-    if (gRoles & kRoleStoreCatalog) {
-        req = fuxi_rewrite_amp_request(req);
-    }
     @try {
         NSString *url = req.URL.absoluteString ?: @"";
         if (fuxi_is_interesting_url(url)) {
@@ -1775,58 +1767,70 @@ static BOOL fuxi_ams_promise_finish_err(id self, SEL _cmd, NSError *err) {
 
 static int64_t fuxi_monotonic_ms(void);
 static int64_t gSapdDeadUntilMs = 0;
-static bool gSapdWasUp = false;
+static int64_t gMescalRelayDeadUntilMs = 0;
+static uint32_t gMescalLogCnt = 0;
 
-static bool fuxi_sapd_available(void) {
+static bool fuxi_mescal_backend_ready(void) {
     int64_t nowMs = fuxi_monotonic_ms();
-    int64_t deadUntil = __atomic_load_n(&gSapdDeadUntilMs, __ATOMIC_RELAXED);
-    if (nowMs < deadUntil) return false;
-    return __atomic_load_n(&gSapdWasUp, __ATOMIC_RELAXED);
+    if (nowMs < __atomic_load_n(&gMescalRelayDeadUntilMs, __ATOMIC_RELAXED) &&
+        nowMs < __atomic_load_n(&gSapdDeadUntilMs, __ATOMIC_RELAXED)) {
+        return false;
+    }
+    return true;
 }
 
 static NSData *fuxi_sapd_sign(NSData *payload) {
-    if (!payload) return nil;
+    if (!payload || payload.length == 0) return nil;
     int64_t nowMs = fuxi_monotonic_ms();
-    if (nowMs < __atomic_load_n(&gSapdDeadUntilMs, __ATOMIC_RELAXED)) {
-        return nil;
-    }
-    int fd = socket(AF_INET, SOCK_STREAM, 0);
-    if (fd < 0) return nil;
-    struct timeval tv = {0, 150000};
-    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
-    struct sockaddr_in addr = {};
-    addr.sin_family = AF_INET;
-    addr.sin_port = htons(8099);
-    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
-        __atomic_store_n(&gSapdWasUp, false, __ATOMIC_RELAXED);
+
+    /* 1. Try local on-device sapd (127.0.0.1:8099/sign) if present. */
+    if (nowMs >= __atomic_load_n(&gSapdDeadUntilMs, __ATOMIC_RELAXED)) {
+        int st = 0, err = 0;
+        NSData *sig = fuxi_http_request_raw("127.0.0.1", 8099, "POST", "/sign", payload, 150, 10, &st, &err);
+        if (st == 200 && sig.length > 0) {
+            if (__atomic_fetch_add(&gMescalLogCnt, 1u, __ATOMIC_RELAXED) < 20u) {
+                os_log_error(gLog, "FuxiMescal[%s]: signed %lu B -> %lu B (src=sapd)",
+                             getprogname() ?: "?", (unsigned long)payload.length, (unsigned long)sig.length);
+            }
+            return sig;
+        }
         __atomic_store_n(&gSapdDeadUntilMs, nowMs + 60000LL, __ATOMIC_RELAXED);
-        close(fd);
+    }
+
+    /* 2. Forward via unsandboxed on-device fuxi-anisetted (127.0.0.1:6969/mescal-sign -> Mac relay). */
+    if (nowMs < __atomic_load_n(&gMescalRelayDeadUntilMs, __ATOMIC_RELAXED)) {
         return nil;
     }
-    __atomic_store_n(&gSapdWasUp, true, __ATOMIC_RELAXED);
-    struct timeval rtv = {10, 0};
-    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &rtv, sizeof(rtv));
-    char hdr[256];
-    int hl = snprintf(hdr, sizeof(hdr),
-                      "POST /sign HTTP/1.1\r\nHost: 127.0.0.1:8099\r\nContent-Type: application/octet-stream\r\nContent-Length: %lu\r\nConnection: close\r\n\r\n",
-                      (unsigned long)payload.length);
-    send(fd, hdr, (size_t)hl, 0);
-    if (payload.length > 0) send(fd, payload.bytes, payload.length, 0);
-    NSMutableData *resp = [NSMutableData data];
-    char buf[2048];
-    ssize_t n;
-    while ((n = recv(fd, buf, sizeof(buf), 0)) > 0) {
-        [resp appendBytes:buf length:(NSUInteger)n];
+    int st = 0, err = 0;
+    NSData *sig = fuxi_http_request_raw("127.0.0.1", 6969, "POST", "/mescal-sign", payload, 2000, 15, &st, &err);
+    if (st == 200 && sig.length > 0) {
+        __atomic_store_n(&gMescalRelayDeadUntilMs, 0LL, __ATOMIC_RELAXED);
+        if (__atomic_fetch_add(&gMescalLogCnt, 1u, __ATOMIC_RELAXED) < 20u) {
+            os_log_error(gLog, "FuxiMescal[%s]: signed %lu B -> %lu B (src=anisetted)",
+                         getprogname() ?: "?", (unsigned long)payload.length, (unsigned long)sig.length);
+        }
+        return sig;
     }
-    close(fd);
-    NSData *sep = [@"\r\n\r\n" dataUsingEncoding:NSUTF8StringEncoding];
-    NSRange r = [resp rangeOfData:sep options:0 range:NSMakeRange(0, resp.length)];
-    if (r.location == NSNotFound) return nil;
-    NSString *statusLine = [[NSString alloc] initWithBytes:resp.bytes length:MIN((NSUInteger)32, r.location) encoding:NSUTF8StringEncoding];
-    if (![statusLine containsString:@"200"]) return nil;
-    NSData *sig = [resp subdataWithRange:NSMakeRange(NSMaxRange(r), resp.length - NSMaxRange(r))];
-    return sig.length > 0 ? sig : nil;
+    if (st == 0 || st == 404) {
+        char host[64] = {0};
+        uint16_t port = 16969;
+        fuxi_load_absinthe_relay(host, sizeof(host), &port);
+        sig = fuxi_http_request_raw(host, port, "POST", "/mescal-sign", payload, 2500, 15, &st, &err);
+        if (st == 200 && sig.length > 0) {
+            __atomic_store_n(&gMescalRelayDeadUntilMs, 0LL, __ATOMIC_RELAXED);
+            if (__atomic_fetch_add(&gMescalLogCnt, 1u, __ATOMIC_RELAXED) < 20u) {
+                os_log_error(gLog, "FuxiMescal[%s]: signed %lu B -> %lu B (src=direct-relay)",
+                             getprogname() ?: "?", (unsigned long)payload.length, (unsigned long)sig.length);
+            }
+            return sig;
+        }
+    }
+    __atomic_store_n(&gMescalRelayDeadUntilMs, nowMs + 10000LL, __ATOMIC_RELAXED);
+    if (__atomic_fetch_add(&gMescalLogCnt, 1u, __ATOMIC_RELAXED) < 20u) {
+        os_log_error(gLog, "FuxiMescal[%s]: sign failed (%lu B, http=%d errno=%d)",
+                     getprogname() ?: "?", (unsigned long)payload.length, st, err);
+    }
+    return nil;
 }
 
 static id fuxi_mescal_promise(id self, SEL _cmd, id data, NSInteger type, id bag) {
@@ -1834,20 +1838,24 @@ static id fuxi_mescal_promise(id self, SEL _cmd, id data, NSInteger type, id bag
     Class promiseCls = objc_getClass("AMSPromise");
     if (sig.length > 0 && promiseCls) {
         id promise = ((id (*)(id, SEL, id))objc_msgSend)((id)promiseCls, sel_registerName("promiseWithResult:"), sig);
-        os_log(gLog, "FuxiAppleID: AMSMescal signaturePromiseFromData(%lu, type=%ld) -> sapd %lu bytes",
-               (unsigned long)[(NSData *)data length], (long)type, (unsigned long)sig.length);
         if (promise) return promise;
     }
-    os_log(gLog, "FuxiAppleID: AMSMescal signaturePromiseFromData fallback (sapd nil)");
     return ((id (*)(id, SEL, id, NSInteger, id))gOrigMescalPromise)(self, _cmd, data, type, bag);
+}
+
+static id fuxi_mescal_sync(id self, SEL _cmd, id data, NSInteger type, id bag, NSError **err) {
+    NSData *sig = [data isKindOfClass:NSData.class] ? fuxi_sapd_sign((NSData *)data) : nil;
+    if (sig.length > 0) {
+        if (err) *err = nil;
+        return sig;
+    }
+    return gOrigMescalSync ? ((id (*)(id, SEL, id, NSInteger, id, NSError **))gOrigMescalSync)(self, _cmd, data, type, bag, err) : nil;
 }
 
 static id fuxi_mescal_sess_sign(id self, SEL _cmd, id data, id bag, NSError **err) {
     NSData *sig = [data isKindOfClass:NSData.class] ? fuxi_sapd_sign((NSData *)data) : nil;
     if (sig.length > 0) {
         if (err) *err = nil;
-        os_log(gLog, "FuxiAppleID: AMSMescalSession signData(%lu) -> sapd %lu bytes",
-               (unsigned long)[(NSData *)data length], (unsigned long)sig.length);
         return sig;
     }
     return ((id (*)(id, SEL, id, id, NSError **))gOrigMescalSessSign)(self, _cmd, data, bag, err);
@@ -1866,10 +1874,7 @@ static id fuxi_mescal_fp_init(__attribute__((ns_consumed)) id self, SEL _cmd, NS
     (void)_cmd;
     (void)type;
     (void)logKey;
-    /* Without hardware FairPlay (fairplayd.H2 disabled), only synthesize a stub signer if
-     * loopback sapd is actually up. Otherwise return nil cleanly so AMSMescalSession treats
-     * Mescal as unavailable instead of priming a dead stub that fails every request with 204. */
-    if (!fuxi_sapd_available()) {
+    if (!fuxi_mescal_backend_ready()) {
         if (err) {
             *err = [NSError errorWithDomain:@"AMSErrorDomain" code:204
                                    userInfo:@{ NSLocalizedDescriptionKey: @"FairPlay Mescal unavailable" }];
@@ -2008,159 +2013,6 @@ static NSString *fuxi_storefront(void) {
 static bool fuxi_is_appstore_proc(void) {
     const char *p = getprogname();
     return p && !strcmp(p, "AppStore");
-}
-
-static bool fuxi_is_media_client_proc(void) {
-    const char *p = getprogname();
-    return p && (!strcmp(p, "AppStore") || !strcmp(p, "Music") || !strcmp(p, "Podcasts") ||
-                 !strcmp(p, "MobileStore") || !strcmp(p, "itunescloudd"));
-}
-
-static bool fuxi_is_web_jwt_client_proc(void) {
-    const char *p = getprogname();
-    return p && (!strcmp(p, "Music") || !strcmp(p, "Podcasts") || !strcmp(p, "itunescloudd"));
-}
-
-static pthread_mutex_t gWebJwtMu = PTHREAD_MUTEX_INITIALIZER;
-static NSString *gWebMediaJwt = nil;
-static int64_t gWebJwtFailUntilMs = 0LL;
-
-static NSString *fuxi_fetch_web_media_jwt(void) {
-    pthread_mutex_lock(&gWebJwtMu);
-    if (gWebMediaJwt.length > 40u) {
-        NSString *tok = gWebMediaJwt;
-        pthread_mutex_unlock(&gWebJwtMu);
-        return tok;
-    }
-    int64_t nowMs = fuxi_monotonic_ms();
-    if (nowMs < gWebJwtFailUntilMs) {
-        pthread_mutex_unlock(&gWebJwtMu);
-        return nil;
-    }
-    pthread_mutex_unlock(&gWebJwtMu);
-
-    NSDictionary *d = fuxi_anisetted_get_json(@"/web-media-token");
-    NSString *tok = [d[@"token"] isKindOfClass:NSString.class] ? (NSString *)d[@"token"] : nil;
-    pthread_mutex_lock(&gWebJwtMu);
-    if (tok.length > 40u) {
-        gWebMediaJwt = [tok copy];
-        gWebJwtFailUntilMs = 0LL;
-        pthread_mutex_unlock(&gWebJwtMu);
-        os_log_error(gLog, "FuxiStore: web media JWT loaded (%lu chars)", (unsigned long)tok.length);
-        return tok;
-    }
-    gWebJwtFailUntilMs = fuxi_monotonic_ms() + 30000LL;
-    pthread_mutex_unlock(&gWebJwtMu);
-    return nil;
-}
-
-static id fuxi_make_media_token_from_string(NSString *tokStr) {
-    Class tokCls = objc_getClass("AMSMediaToken");
-    if (!tokCls || !tokStr.length) return nil;
-    NSDate *exp = [NSDate dateWithTimeIntervalSinceNow:36000.0];
-    typedef id (*FuxiMediaTokInitFn)(__attribute__((ns_consumed)) id, SEL, id, id, double, BOOL) __attribute__((ns_returns_retained));
-    id alloc = ((FuxiObjcAllocFn)objc_msgSend)((id)tokCls, sel_registerName("alloc"));
-    if (!alloc) return nil;
-    return ((FuxiMediaTokInitFn)objc_msgSend)(alloc, sel_registerName("initWithString:expirationDate:lifetime:valid:"),
-                                              tokStr, exp, 36000.0, YES);
-}
-
-static void fuxi_apply_store_req_flags(id req, NSURL *url);
-
-static NSURLRequest *fuxi_rewrite_amp_request(NSURLRequest *req) {
-    if (!req || fuxi_is_accountsd_proc()) return req;
-    NSURL *u = req.URL;
-    NSString *host = u.host.lowercaseString;
-    if (!host.length) return req;
-
-    /* 1. App Store catalog fallback: when sf-api-token-service cannot mint a Mescal/PAT token
-     * (no Authorization: Bearer JWT), route GET amp-api*.apps.apple.com requests through Apple's
-     * official unauthenticated edge proxy https://apps.apple.com/api/apps/<path> (verified HTTP 200
-     * for Today/Rooms/Apps; X-Apple-Store-Front MUST be stripped or apps.apple.com returns 404). */
-    if ([host isEqualToString:@"amp-api.apps.apple.com"] ||
-        [host isEqualToString:@"amp-api-edge.apps.apple.com"] ||
-        [host isEqualToString:@"amp-api-search-edge.apps.apple.com"]) {
-        NSString *method = req.HTTPMethod.uppercaseString;
-        if (!method.length || [method isEqualToString:@"GET"]) {
-            NSString *auth = [req valueForHTTPHeaderField:@"Authorization"];
-            BOOL hasRealBearer = (auth.length > 60u && [auth hasPrefix:@"Bearer eyJ"]);
-            if (!hasRealBearer) {
-                NSURLComponents *comps = [NSURLComponents componentsWithURL:u resolvingAgainstBaseURL:NO];
-                if (comps) {
-                    comps.host = @"apps.apple.com";
-                    NSString *ep = comps.percentEncodedPath ?: @"/";
-                    if (![ep hasPrefix:@"/api/apps/"]) {
-                        comps.percentEncodedPath = [ep hasPrefix:@"/"]
-                            ? [@"/api/apps" stringByAppendingString:ep]
-                            : [@"/api/apps/" stringByAppendingString:ep];
-                    }
-                    NSURL *newUrl = comps.URL;
-                    if (newUrl) {
-                        NSMutableURLRequest *mreq = [req mutableCopy];
-                        mreq.URL = newUrl;
-                        NSMutableDictionary *hdrs = mreq.allHTTPHeaderFields
-                            ? [mreq.allHTTPHeaderFields mutableCopy] : [NSMutableDictionary dictionary];
-                        for (NSString *k in [hdrs.allKeys copy]) {
-                            NSString *lk = k.lowercaseString;
-                            if ([lk isEqualToString:@"x-apple-store-front"] ||
-                                [lk isEqualToString:@"authorization"] ||
-                                [lk isEqualToString:@"x-apple-amd"] ||
-                                [lk isEqualToString:@"x-apple-amd-m"] ||
-                                [lk isEqualToString:@"x-apple-amd-rinfo"]) {
-                                [hdrs removeObjectForKey:k];
-                            }
-                        }
-                        hdrs[@"Origin"] = @"https://apps.apple.com";
-                        hdrs[@"Referer"] = @"https://apps.apple.com/";
-                        mreq.allHTTPHeaderFields = hdrs;
-                        fuxi_apply_store_req_flags(mreq, newUrl);
-                        static uint32_t sAppsRewriteLog = 0u;
-                        if (__atomic_fetch_add(&sAppsRewriteLog, 1u, __ATOMIC_RELAXED) < 16u) {
-                            os_log_error(gLog, "FuxiStore: apps-proxy[%s] %{public}@ -> %{public}@",
-                                         getprogname() ?: "?", u.path ?: @"/", newUrl.path ?: @"/");
-                        }
-                        return mreq;
-                    }
-                }
-            }
-        }
-        return req;
-    }
-
-    /* 2. Music & Podcasts catalog fallback: Apple's official web AMPWebPlay JWT returns HTTP 200
-     * on amp-api.music.apple.com and amp-api.podcasts.apple.com when paired with Origin: https://music.apple.com. */
-    if ([host containsString:@"amp-api"] &&
-        ([host hasSuffix:@".music.apple.com"] || [host hasSuffix:@".podcasts.apple.com"])) {
-        NSString *auth = [req valueForHTTPHeaderField:@"Authorization"];
-        NSString *webJwt = nil;
-        pthread_mutex_lock(&gWebJwtMu);
-        webJwt = gWebMediaJwt;
-        pthread_mutex_unlock(&gWebJwtMu);
-        BOOL needsJwt = !(auth.length > 60u && [auth hasPrefix:@"Bearer eyJ"]);
-        BOOL usingWebJwt = (webJwt.length > 40u && auth && [auth containsString:webJwt]);
-        if (needsJwt && !pthread_main_np()) {
-            webJwt = fuxi_fetch_web_media_jwt();
-            usingWebJwt = (webJwt.length > 40u);
-        }
-        if (usingWebJwt && webJwt.length > 40u) {
-            NSMutableURLRequest *mreq = [req mutableCopy];
-            if (needsJwt) {
-                [mreq setValue:[@"Bearer " stringByAppendingString:webJwt] forHTTPHeaderField:@"Authorization"];
-            }
-            if (![mreq valueForHTTPHeaderField:@"Origin"].length) {
-                [mreq setValue:@"https://music.apple.com" forHTTPHeaderField:@"Origin"];
-            }
-            fuxi_apply_store_req_flags(mreq, mreq.URL);
-            static uint32_t sMediaJwtLog = 0u;
-            if (__atomic_fetch_add(&sMediaJwtLog, 1u, __ATOMIC_RELAXED) < 12u) {
-                os_log_error(gLog, "FuxiStore: media-jwt[%s] %{public}@%{public}@",
-                             getprogname() ?: "?", host, u.path ?: @"/");
-            }
-            return mreq;
-        }
-    }
-
-    return req;
 }
 
 static bool fuxi_is_accountsd_proc(void) {
@@ -2378,9 +2230,6 @@ static void fuxi_store_mreq_set_url(id self, SEL _cmd, NSURL *url) {
 }
 
 static void fuxi_store_sess_create(id self, SEL _cmd, id req, unsigned long long sp, id activity, id h1, id h2) {
-    if ([req isKindOfClass:NSURLRequest.class]) {
-        req = fuxi_rewrite_amp_request((NSURLRequest *)req);
-    }
     NSURL *u = [req respondsToSelector:@selector(URL)] ? ((NSURL *(*)(id, SEL))objc_msgSend)(req, @selector(URL)) : nil;
     NSString *us = u.absoluteString;
     bool wantApiTok = (us && [us containsString:@"apiToken"]);
@@ -2405,7 +2254,7 @@ static void fuxi_store_sess_create(id self, SEL _cmd, id req, unsigned long long
 
 static id fuxi_store_fetch_media_token(id self, SEL _cmd) {
     if (!gOrigFetchMediaToken) return nil;
-    if (!fuxi_is_media_client_proc()) {
+    if (!fuxi_is_appstore_proc()) {
         return ((id (*)(id, SEL))gOrigFetchMediaToken)(self, _cmd);
     }
     Class mutCls = objc_getClass("AMSMutablePromise");
@@ -2423,12 +2272,6 @@ static id fuxi_store_fetch_media_token(id self, SEL _cmd) {
             dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
                 if ([ours respondsToSelector:finSel] && ((BOOL (*)(id, SEL))objc_msgSend)(ours, finSel)) return;
                 id made = fuxi_make_media_token();
-                if (!made && fuxi_is_web_jwt_client_proc()) {
-                    NSString *webJwt = fuxi_fetch_web_media_jwt();
-                    if (webJwt.length > 40u) {
-                        made = fuxi_make_media_token_from_string(webJwt);
-                    }
-                }
                 if (!([ours respondsToSelector:finSel] && ((BOOL (*)(id, SEL))objc_msgSend)(ours, finSel))) {
                     if (made) {
                         ((void (*)(id, SEL, id))objc_msgSend)(ours, sel_registerName("finishWithResult:"), made);
@@ -2495,7 +2338,7 @@ static id fuxi_store_result_data(id self, SEL _cmd) {
     NSURL *u = [resp respondsToSelector:@selector(URL)] ? ((NSURL *(*)(id, SEL))objc_msgSend)(resp, @selector(URL)) : nil;
     NSString *us = u.absoluteString;
     NSData *patched = nil;
-    if (us && ([us containsString:@"amp-api"] || [us containsString:@"/api/apps/"]) &&
+    if (us && [us containsString:@"amp-api"] &&
         data.length >= 16u && data.length <= 4u * 1024u * 1024u &&
         memmem(data.bytes, data.length, "Placeholder.mill", 16u) != NULL) {
         NSError *err = nil;
@@ -2835,6 +2678,7 @@ static void fuxi_install_hooks(void) {
         if (mescal) {
             Class meta = object_getClass(mescal);
             fuxi_swizzle(meta, "signaturePromiseFromData:type:bag:", (IMP)fuxi_mescal_promise, &gOrigMescalPromise, &gHookedMescalPromise, "+[AMSMescal signaturePromiseFromData:type:bag:]");
+            fuxi_swizzle(meta, "signatureFromData:type:bag:error:", (IMP)fuxi_mescal_sync, &gOrigMescalSync, &gHookedMescalSync, "+[AMSMescal signatureFromData:type:bag:error:]");
         }
         Class msess = objc_getClass("AMSMescalSession");
         fuxi_swizzle(msess, "signData:bag:error:", (IMP)fuxi_mescal_sess_sign, &gOrigMescalSessSign, &gHookedMescalSessSign, "-[AMSMescalSession signData:bag:error:]");
@@ -3065,6 +2909,9 @@ __attribute__((constructor)) static void fuxi_appleid_init(void) {
         gRoles = kRoleKeychain | kRoleAbsinthe | kRoleAnisette;
     } else if (!strcmp(prog, "Preferences")) {
         gRoles = kRoleKeychain | kRoleAbsinthe | kRoleFairPlayUA | kRoleAnisette | kRoleMescal;
+    } else if (!strcmp(prog, "Weather") || !strcmp(prog, "weatherd") || !strcmp(prog, "WeatherWidget") ||
+               !strcmp(prog, "Stocks") || !strcmp(prog, "StocksWidget")) {
+        gRoles = kRoleMescal;
     } else if (!strcmp(prog, "ind") || !strcmp(prog, "familycircled") || !strcmp(prog, "cloudd")) {
         gRoles = kRoleKeychain | kRoleAbsinthe | kRoleAnisette;
     }

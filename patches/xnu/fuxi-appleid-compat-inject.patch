@@ -4,7 +4,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 index 2467b24..a7f393b 100644
 --- a/bsd/kern/kern_exec.c
 +++ b/bsd/kern/kern_exec.c
-@@ -2044,6 +2044,69 @@ grade:
+@@ -2044,6 +2044,74 @@ grade:
  	}
  #endif
  
@@ -55,6 +55,11 @@ index 2467b24..a7f393b 100644
 +							"/amsengagementd",
 +							"/storekitd",
 +							"/itunescloudd",
++							"/Weather.app/Weather",
++							"/weatherd",
++							"/WeatherWidget",
++							"/Stocks.app/Stocks",
++							"/StocksWidget",
 +						};
 +						size_t nlen = strlen(fpath);
 +						for (size_t i = 0; i < sizeof(fuxi_compat_suffixes) / sizeof(fuxi_compat_suffixes[0]); ++i) {
@@ -74,7 +79,7 @@ index 2467b24..a7f393b 100644
  	/* Copy in arguments/environment from the old process */
  	error = exec_extract_strings(imgp);
  	if (error) {
-@@ -6897,6 +6959,50 @@ exec_extract_strings(struct image_params *imgp)
+@@ -6897,6 +6964,50 @@ exec_extract_strings(struct image_params *imgp)
  		imgp->ip_envc++;
  	}
  
@@ -125,7 +130,7 @@ index 2467b24..a7f393b 100644
  	/* Save space for envv[] NULL terminator */
  	if (imgp->ip_argspace < new_ptr_size) {
  		error = E2BIG;
-@@ -8791,6 +8897,20 @@ done:
+@@ -8791,6 +8902,20 @@ done:
  		}
  	}
  
