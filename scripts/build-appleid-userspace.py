@@ -138,9 +138,9 @@ def main():
             'EnablePressuredExit': False,
             'ProcessType': 'Adaptive',
             'JetsamProperties': {
-                'ActiveSoftMemoryLimit': 48,
-                'InactiveHardMemoryLimit': 32,
-                'JetsamMemoryLimit': 48,
+                'ActiveSoftMemoryLimit': 256,
+                'InactiveHardMemoryLimit': 192,
+                'JetsamMemoryLimit': 256,
                 'JetsamPriority': 100,
             },
             'ThrottleInterval': 3,

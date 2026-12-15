@@ -28,6 +28,7 @@
 #include "fuxi_fpdec.h"
 
 #include <arpa/inet.h>
+#include <dirent.h>
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -37,6 +38,7 @@
 #include <poll.h>
 #include <pthread.h>
 #include <signal.h>
+#include <spawn.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -44,7 +46,9 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/sysctl.h>
 #include <sys/time.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -2305,6 +2309,669 @@ handle_client(int cfd)
     }
 }
 
+// ============================================================================
+// usb_debug-only LAN FairPlay Enrollment Listener (0.0.0.0:16970)
+// Active ONLY when kern.bootargs contains qcom-usb-debug=1.
+// ============================================================================
+#define FUXI_ENROLL_PORT 16970u
+#define FUXI_ENROLL_DIR  "/private/var/containers/Bundle/Application/fp.app"
+#define FUXI_ENROLL_MAX_UPLOAD (48u * 1024u * 1024u)
+
+static pthread_mutex_t g_enroll_mu = PTHREAD_MUTEX_INITIALIZER;
+static pid_t g_enroll_pid = -1;
+
+static bool
+fuxi_is_usb_debug_boot(void)
+{
+    char bootargs[1024];
+    memset(bootargs, 0, sizeof(bootargs));
+    size_t len = sizeof(bootargs) - 1u;
+    if (sysctlbyname("kern.bootargs", bootargs, &len, NULL, 0) != 0) return false;
+    return strstr(bootargs, "qcom-usb-debug=1") != NULL;
+}
+
+static int
+fuxi_hex_nibble(char c)
+{
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+static bool
+fuxi_enroll_query_param(const char *path, const char *key, char *out, size_t cap)
+{
+    if (!path || !key || !out || cap == 0u) return false;
+    out[0] = '\0';
+    const char *q = strchr(path, '?');
+    if (!q) return false;
+    q++;
+    size_t klen = strlen(key);
+    while (*q) {
+        const char *amp = strchr(q, '&');
+        size_t seg = amp ? (size_t)(amp - q) : strlen(q);
+        if (seg > klen && strncmp(q, key, klen) == 0 && q[klen] == '=') {
+            const char *v = q + klen + 1u;
+            size_t vlen = seg - klen - 1u;
+            size_t oi = 0u;
+            for (size_t i = 0u; i < vlen && oi + 1u < cap; ++i) {
+                if (v[i] == '%' && i + 2u < vlen) {
+                    int hi = fuxi_hex_nibble(v[i + 1u]);
+                    int lo = fuxi_hex_nibble(v[i + 2u]);
+                    if (hi >= 0 && lo >= 0) {
+                        out[oi++] = (char)((hi << 4) | lo);
+                        i += 2u;
+                        continue;
+                    }
+                } else if (v[i] == '+') {
+                    out[oi++] = ' ';
+                    continue;
+                }
+                out[oi++] = v[i];
+            }
+            out[oi] = '\0';
+            return oi > 0u;
+        }
+        if (!amp) break;
+        q = amp + 1;
+    }
+    return false;
+}
+
+static bool
+fuxi_enroll_safe_relpath(const char *rel)
+{
+    if (!rel || !rel[0] || rel[0] == '/' || strlen(rel) > 220u) return false;
+    if (strstr(rel, "..") != NULL) return false;
+    for (const unsigned char *p = (const unsigned char *)rel; *p; ++p) {
+        unsigned char c = *p;
+        bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+                  c == '.' || c == '_' || c == '-' || c == '/' || c == ' ';
+        if (!ok) return false;
+    }
+    return true;
+}
+
+static void
+fuxi_mkdir_p(const char *dir, mode_t mode)
+{
+    char tmp[PATH_MAX];
+    if (!dir || strlen(dir) >= sizeof(tmp)) return;
+    strlcpy(tmp, dir, sizeof(tmp));
+    for (char *p = tmp + 1; *p; ++p) {
+        if (*p == '/') {
+            *p = '\0';
+            (void)mkdir(tmp, mode);
+            *p = '/';
+        }
+    }
+    (void)mkdir(tmp, mode);
+}
+
+static bool
+fuxi_find_installed_sinf(char *out, size_t cap)
+{
+    if (!out || cap == 0u) return false;
+    out[0] = '\0';
+    DIR *root = opendir("/private/var/containers/Bundle/Application");
+    if (root) {
+        struct dirent *ent;
+        while ((ent = readdir(root)) != NULL) {
+            if (ent->d_name[0] == '.' || strcmp(ent->d_name, "fp.app") == 0) continue;
+            char appdir[PATH_MAX];
+            snprintf(appdir, sizeof(appdir), "/private/var/containers/Bundle/Application/%s", ent->d_name);
+            DIR *sub = opendir(appdir);
+            if (!sub) continue;
+            struct dirent *se;
+            while ((se = readdir(sub)) != NULL) {
+                size_t nl = strlen(se->d_name);
+                if (nl < 5u || strcmp(se->d_name + nl - 4u, ".app") != 0) continue;
+                char scdir[PATH_MAX];
+                snprintf(scdir, sizeof(scdir), "%s/%s/SC_Info", appdir, se->d_name);
+                DIR *sd = opendir(scdir);
+                if (!sd) continue;
+                struct dirent *fe;
+                while ((fe = readdir(sd)) != NULL) {
+                    size_t fl = strlen(fe->d_name);
+                    if (fl > 5u && strcmp(fe->d_name + fl - 5u, ".sinf") == 0) {
+                        snprintf(out, cap, "%s/%s", scdir, fe->d_name);
+                        closedir(sd);
+                        closedir(sub);
+                        closedir(root);
+                        return true;
+                    }
+                }
+                closedir(sd);
+            }
+            closedir(sub);
+        }
+        closedir(root);
+    }
+    DIR *td = opendir("/private/var/tmp");
+    if (td) {
+        struct dirent *fe;
+        while ((fe = readdir(td)) != NULL) {
+            if (strncmp(fe->d_name, "fuxi_sinf_", 10u) == 0) {
+                snprintf(out, cap, "/private/var/tmp/%s", fe->d_name);
+                closedir(td);
+                return true;
+            }
+        }
+        closedir(td);
+    }
+    return false;
+}
+
+static std::string
+fuxi_json_escape(const std::string &s)
+{
+    std::string out;
+    out.reserve(s.size() + 16u);
+    for (unsigned char c : s) {
+        if (c == '"') out += "\\\"";
+        else if (c == '\\') out += "\\\\";
+        else if (c == '\n') out += "\\n";
+        else if (c == '\r') out += "\\r";
+        else if (c == '\t') out += "\\t";
+        else if (c >= 0x20u && c < 0x7fu) out.push_back((char)c);
+    }
+    return out;
+}
+
+static std::string
+fuxi_read_file_tail(const char *path, size_t max_bytes)
+{
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return "";
+    struct stat st;
+    if (fstat(fd, &st) != 0 || st.st_size <= 0) {
+        close(fd);
+        return "";
+    }
+    off_t sz = st.st_size;
+    off_t start = (sz > (off_t)max_bytes) ? (sz - (off_t)max_bytes) : 0;
+    if (start > 0) (void)lseek(fd, start, SEEK_SET);
+    size_t want = (size_t)(sz - start);
+    std::string buf(want, '\0');
+    ssize_t n = read(fd, &buf[0], want);
+    close(fd);
+    if (n <= 0) return "";
+    buf.resize((size_t)n);
+    return buf;
+}
+
+static off_t
+fuxi_file_size_or_zero(const char *path)
+{
+    struct stat st;
+    return (stat(path, &st) == 0 && S_ISREG(st.st_mode)) ? st.st_size : 0;
+}
+
+static void
+fuxi_enroll_reap_locked(void)
+{
+    if (g_enroll_pid > 0) {
+        int status = 0;
+        pid_t r = waitpid(g_enroll_pid, &status, WNOHANG);
+        if (r == g_enroll_pid || (r < 0 && errno == ECHILD)) {
+            g_enroll_pid = -1;
+        }
+    }
+}
+
+static void
+fuxi_send_file_stream(int cfd, const char *path)
+{
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+        send_http_json(cfd, 404, "Not Found", "{\"error\":\"file_not_found\"}");
+        return;
+    }
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        close(fd);
+        send_http_json(cfd, 404, "Not Found", "{\"error\":\"not_regular_file\"}");
+        return;
+    }
+    char hdr[256];
+    int n = snprintf(hdr, sizeof(hdr),
+                     "HTTP/1.1 200 OK\r\n"
+                     "Content-Type: application/octet-stream\r\n"
+                     "Content-Length: %lld\r\n"
+                     "Cache-Control: no-store\r\n"
+                     "Connection: close\r\n\r\n",
+                     (long long)st.st_size);
+    if (n > 0) send_all(cfd, hdr, (size_t)n);
+    uint8_t buf[65536];
+    for (;;) {
+        ssize_t r = read(fd, buf, sizeof(buf));
+        if (r < 0 && errno == EINTR) continue;
+        if (r <= 0) break;
+        send_all(cfd, buf, (size_t)r);
+    }
+    close(fd);
+}
+
+static void
+fuxi_enroll_handle_client(int cfd)
+{
+    @autoreleasepool {
+        struct timeval tv = {30, 0};
+        (void)setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+        (void)setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+
+        std::string hdr_buf;
+        hdr_buf.reserve(4096);
+        char chunk[4096];
+        size_t hdr_end = std::string::npos;
+        while (hdr_buf.size() < 8192u) {
+            ssize_t n = recv(cfd, chunk, sizeof(chunk), 0);
+            if (n < 0 && errno == EINTR) continue;
+            if (n <= 0) { close(cfd); return; }
+            hdr_buf.append(chunk, (size_t)n);
+            hdr_end = hdr_buf.find("\r\n\r\n");
+            if (hdr_end != std::string::npos) break;
+        }
+        if (hdr_end == std::string::npos) {
+            send_http_json(cfd, 400, "Bad Request", "{\"error\":\"bad_headers\"}");
+            close(cfd);
+            return;
+        }
+        size_t body_start = hdr_end + 4u;
+        size_t line_end = hdr_buf.find("\r\n");
+        std::string req_line = hdr_buf.substr(0, line_end);
+        size_t sp1 = req_line.find(' ');
+        size_t sp2 = (sp1 != std::string::npos) ? req_line.find(' ', sp1 + 1u) : std::string::npos;
+        if (sp1 == std::string::npos || sp2 == std::string::npos) {
+            send_http_json(cfd, 400, "Bad Request", "{\"error\":\"bad_request_line\"}");
+            close(cfd);
+            return;
+        }
+        std::string method = req_line.substr(0, sp1);
+        std::string path_str = req_line.substr(sp1 + 1u, sp2 - sp1 - 1u);
+        const char *path = path_str.c_str();
+
+        size_t content_len = 0u;
+        std::string hdr_only = hdr_buf.substr(0, hdr_end);
+        for (size_t pos = line_end + 2u; pos < hdr_only.size(); ) {
+            size_t eol = hdr_only.find("\r\n", pos);
+            if (eol == std::string::npos) eol = hdr_only.size();
+            if (eol - pos > 15u && strncasecmp(hdr_only.c_str() + pos, "Content-Length:", 15u) == 0) {
+                content_len = (size_t)strtoull(hdr_only.c_str() + pos + 15u, NULL, 10);
+                break;
+            }
+            pos = eol + 2u;
+        }
+
+        // Streaming large file upload directly to disk (up to 48 MiB, 64 KiB buffer)
+        if (fuxi_ani_path_is_endpoint(path, "/enroll/upload")) {
+            if (method != "POST") {
+                send_http_json(cfd, 405, "Method Not Allowed", "{\"error\":\"method_not_allowed\"}");
+                close(cfd);
+                return;
+            }
+            char rel[256] = "";
+            if (!fuxi_enroll_query_param(path, "path", rel, sizeof(rel)) || !fuxi_enroll_safe_relpath(rel)) {
+                send_http_json(cfd, 400, "Bad Request", "{\"error\":\"invalid_path\"}");
+                close(cfd);
+                return;
+            }
+            if (content_len > FUXI_ENROLL_MAX_UPLOAD) {
+                send_http_json(cfd, 413, "Payload Too Large", "{\"error\":\"too_large\"}");
+                close(cfd);
+                return;
+            }
+            char dst[PATH_MAX], tmp[PATH_MAX], parent[PATH_MAX];
+            snprintf(dst, sizeof(dst), "%s/%s", FUXI_ENROLL_DIR, rel);
+            snprintf(tmp, sizeof(tmp), "%s.tmp", dst);
+            strlcpy(parent, dst, sizeof(parent));
+            char *sl = strrchr(parent, '/');
+            if (sl) { *sl = '\0'; fuxi_mkdir_p(parent, 0755); }
+            (void)unlink(tmp);
+            int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0755);
+            if (fd < 0) {
+                send_http_json(cfd, 500, "Internal Server Error", "{\"error\":\"open_failed\"}");
+                close(cfd);
+                return;
+            }
+            size_t written = 0u;
+            size_t avail = hdr_buf.size() - body_start;
+            if (avail > 0u) {
+                size_t take = (avail < content_len) ? avail : content_len;
+                ssize_t w = write(fd, hdr_buf.data() + body_start, take);
+                if (w > 0) written += (size_t)w;
+            }
+            uint8_t sbuf[65536];
+            while (written < content_len) {
+                size_t rem = content_len - written;
+                size_t want = rem < sizeof(sbuf) ? rem : sizeof(sbuf);
+                ssize_t r = recv(cfd, sbuf, want, 0);
+                if (r < 0 && errno == EINTR) continue;
+                if (r <= 0) break;
+                size_t off = 0u;
+                while (off < (size_t)r) {
+                    ssize_t w = write(fd, sbuf + off, (size_t)r - off);
+                    if (w < 0 && errno == EINTR) continue;
+                    if (w <= 0) break;
+                    off += (size_t)w;
+                }
+                written += off;
+                if (off < (size_t)r) break;
+            }
+            (void)fchmod(fd, 0755);
+            (void)fsync(fd);
+            close(fd);
+            if (written != content_len || rename(tmp, dst) != 0) {
+                (void)unlink(tmp);
+                send_http_json(cfd, 500, "Internal Server Error", "{\"error\":\"write_incomplete\"}");
+                close(cfd);
+                return;
+            }
+            char jbuf[384];
+            snprintf(jbuf, sizeof(jbuf), "{\"ok\":true,\"path\":\"%s\",\"bytes\":%zu}",
+                     fuxi_json_escape(rel).c_str(), written);
+            send_http_json(cfd, 200, "OK", std::string(jbuf));
+            close(cfd);
+            return;
+        }
+
+        // For all other endpoints, read small request body (up to 1 MiB)
+        if (content_len > 1024u * 1024u) {
+            send_http_json(cfd, 413, "Payload Too Large", "{\"error\":\"payload_too_large\"}");
+            close(cfd);
+            return;
+        }
+        std::vector<uint8_t> req_body;
+        req_body.reserve(content_len);
+        if (hdr_buf.size() > body_start) {
+            size_t avail = hdr_buf.size() - body_start;
+            size_t take = avail < content_len ? avail : content_len;
+            req_body.insert(req_body.end(),
+                            (const uint8_t *)hdr_buf.data() + body_start,
+                            (const uint8_t *)hdr_buf.data() + body_start + take);
+        }
+        while (req_body.size() < content_len) {
+            uint8_t bbuf[4096];
+            size_t rem = content_len - req_body.size();
+            ssize_t r = recv(cfd, bbuf, rem < sizeof(bbuf) ? rem : sizeof(bbuf), 0);
+            if (r < 0 && errno == EINTR) continue;
+            if (r <= 0) break;
+            req_body.insert(req_body.end(), bbuf, bbuf + r);
+        }
+
+        if (fuxi_ani_path_is_endpoint(path, "/enroll/status")) {
+            pthread_mutex_lock(&g_enroll_mu);
+            fuxi_enroll_reap_locked();
+            pid_t wpid = g_enroll_pid;
+            pthread_mutex_unlock(&g_enroll_mu);
+            off_t kb_sz = fuxi_file_size_or_zero(FUXI_ENROLL_DIR "/arm64e_enroll/kb_tx2.bin");
+            off_t sidb_sz = fuxi_file_size_or_zero(FUXI_ENROLL_DIR "/arm64e_enroll/SC Info/SC Info.sidb");
+            char sinf_path[PATH_MAX] = "";
+            bool has_sinf = fuxi_find_installed_sinf(sinf_path, sizeof(sinf_path));
+            off_t sinf_sz = has_sinf ? fuxi_file_size_or_zero(sinf_path) : 0;
+            size_t creds = fuxi_fpdec_count_creds(RW_FPDEC_DEFAULT_CRED_DIR);
+            std::string log_tail = fuxi_json_escape(fuxi_read_file_tail(FUXI_ENROLL_DIR "/wait.log", 2048u));
+            std::string body = "{";
+            char head[512];
+            snprintf(head, sizeof(head),
+                     "\"ok\":true,\"creds\":%zu,\"armed\":%s,\"wait_pid\":%d,"
+                     "\"kb_tx2_bytes\":%lld,\"sidb_bytes\":%lld,\"sinf_bytes\":%lld,\"sinf_path\":\"%s\",\"log_tail\":\"",
+                     creds, creds > 0u ? "true" : "false", (int)wpid,
+                     (long long)kb_sz, (long long)sidb_sz, (long long)sinf_sz,
+                     fuxi_json_escape(sinf_path).c_str());
+            body += head;
+            body += log_tail;
+            body += "\"}";
+            send_http_json(cfd, 200, "OK", body);
+            close(cfd);
+            return;
+        }
+
+        if (fuxi_ani_path_is_endpoint(path, "/enroll/start")) {
+            char mac[32] = "", dsid[32] = "", uuid[64] = "00000000-0000-0000-0000-000000000000", serial[32] = "C02000000000";
+            if (!fuxi_enroll_query_param(path, "mac", mac, sizeof(mac)) || strlen(mac) != 12u ||
+                !fuxi_enroll_query_param(path, "dsid", dsid, sizeof(dsid))) {
+                send_http_json(cfd, 400, "Bad Request", "{\"error\":\"mac_12hex_and_dsid_required\"}");
+                close(cfd);
+                return;
+            }
+            (void)fuxi_enroll_query_param(path, "uuid", uuid, sizeof(uuid));
+            (void)fuxi_enroll_query_param(path, "serial", serial, sizeof(serial));
+
+            pthread_mutex_lock(&g_enroll_mu);
+            fuxi_enroll_reap_locked();
+            if (g_enroll_pid > 0) {
+                (void)kill(g_enroll_pid, SIGKILL);
+                (void)waitpid(g_enroll_pid, NULL, 0);
+                g_enroll_pid = -1;
+            }
+            pthread_mutex_unlock(&g_enroll_mu);
+
+            fuxi_mkdir_p(FUXI_ENROLL_DIR "/arm64e_enroll/SC Info", 0755);
+            (void)unlink(FUXI_ENROLL_DIR "/arm64e_enroll/kb_tx2.bin");
+            (void)unlink(FUXI_ENROLL_DIR "/arm64e_enroll/go.flag");
+            (void)unlink(FUXI_ENROLL_DIR "/arm64e_enroll/server_div.bin");
+            (void)unlink(FUXI_ENROLL_DIR "/arm64e_enroll/server_kb.bin");
+            (void)unlink(FUXI_ENROLL_DIR "/arm64e_enroll/SC Info/SC Info.sidb");
+            (void)unlink(FUXI_ENROLL_DIR "/arm64e_enroll/SC Info/SC Info.sidd");
+            (void)unlink(FUXI_ENROLL_DIR "/wait.log");
+
+            std::string e_dyld = "DYLD_INSERT_LIBRARIES=" FUXI_ENROLL_DIR "/libinproc_fpd.dylib";
+            std::string e_root = "FP_FPSD_ROOT=" FUXI_ENROLL_DIR "/arm64e_enroll";
+            std::string e_sc   = "FP_SC_DIR=" FUXI_ENROLL_DIR "/arm64e_enroll/SC Info";
+            std::string e_mac  = std::string("FP_MAC_HEX=") + mac;
+            std::string e_dsid = std::string("FP_DSID=") + dsid;
+            std::string e_uuid = std::string("FP_UUID=") + uuid;
+            std::string e_ser  = std::string("FP_SERIAL=") + serial;
+            char *envp[] = {
+                (char *)e_dyld.c_str(),
+                (char *)e_root.c_str(),
+                (char *)e_sc.c_str(),
+                (char *)e_mac.c_str(),
+                (char *)e_dsid.c_str(),
+                (char *)e_uuid.c_str(),
+                (char *)e_ser.c_str(),
+                (char *)"PATH=/usr/bin:/bin:/usr/sbin:/sbin",
+                NULL
+            };
+            char *argv_c[] = { (char *)(FUXI_ENROLL_DIR "/e2e_arm64e_wait"), NULL };
+            posix_spawn_file_actions_t fa;
+            posix_spawn_file_actions_init(&fa);
+            posix_spawn_file_actions_addopen(&fa, STDOUT_FILENO, FUXI_ENROLL_DIR "/wait.log", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+            posix_spawn_file_actions_adddup2(&fa, STDOUT_FILENO, STDERR_FILENO);
+            pid_t child = -1;
+            int sp_rc = posix_spawn(&child, FUXI_ENROLL_DIR "/e2e_arm64e_wait", &fa, NULL, argv_c, envp);
+            posix_spawn_file_actions_destroy(&fa);
+            if (sp_rc != 0 || child <= 0) {
+                char ebuf[160];
+                snprintf(ebuf, sizeof(ebuf), "{\"ok\":false,\"error\":\"spawn_failed\",\"errno\":%d}", sp_rc);
+                send_http_json(cfd, 500, "Internal Server Error", std::string(ebuf));
+                close(cfd);
+                return;
+            }
+            pthread_mutex_lock(&g_enroll_mu);
+            g_enroll_pid = child;
+            pthread_mutex_unlock(&g_enroll_mu);
+
+            off_t kb_sz = 0;
+            for (int i = 0; i < 150; ++i) {
+                kb_sz = fuxi_file_size_or_zero(FUXI_ENROLL_DIR "/arm64e_enroll/kb_tx2.bin");
+                if (kb_sz > 0) break;
+                pthread_mutex_lock(&g_enroll_mu);
+                fuxi_enroll_reap_locked();
+                bool dead = (g_enroll_pid <= 0);
+                pthread_mutex_unlock(&g_enroll_mu);
+                if (dead) break;
+                usleep(100000);
+            }
+            std::string log_tail = fuxi_json_escape(fuxi_read_file_tail(FUXI_ENROLL_DIR "/wait.log", 2048u));
+            char head[256];
+            snprintf(head, sizeof(head), "{\"ok\":%s,\"pid\":%d,\"kb_tx2_bytes\":%lld,\"log_tail\":\"",
+                     kb_sz > 0 ? "true" : "false", (int)child, (long long)kb_sz);
+            std::string body = std::string(head) + log_tail + "\"}";
+            send_http_json(cfd, kb_sz > 0 ? 200 : 500, kb_sz > 0 ? "OK" : "Internal Server Error", body);
+            close(cfd);
+            return;
+        }
+
+        if (fuxi_ani_path_is_endpoint(path, "/enroll/go")) {
+            int ffd = open(FUXI_ENROLL_DIR "/arm64e_enroll/go.flag", O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+            if (ffd >= 0) close(ffd);
+            off_t sidb_sz = 0;
+            for (int i = 0; i < 200; ++i) {
+                sidb_sz = fuxi_file_size_or_zero(FUXI_ENROLL_DIR "/arm64e_enroll/SC Info/SC Info.sidb");
+                if (sidb_sz > 0) break;
+                pthread_mutex_lock(&g_enroll_mu);
+                fuxi_enroll_reap_locked();
+                bool dead = (g_enroll_pid <= 0);
+                pthread_mutex_unlock(&g_enroll_mu);
+                if (dead) break;
+                usleep(100000);
+            }
+            sidb_sz = fuxi_file_size_or_zero(FUXI_ENROLL_DIR "/arm64e_enroll/SC Info/SC Info.sidb");
+            std::string log_tail = fuxi_json_escape(fuxi_read_file_tail(FUXI_ENROLL_DIR "/wait.log", 2048u));
+            char head[256];
+            snprintf(head, sizeof(head), "{\"ok\":%s,\"sidb_bytes\":%lld,\"log_tail\":\"",
+                     sidb_sz > 0 ? "true" : "false", (long long)sidb_sz);
+            std::string body = std::string(head) + log_tail + "\"}";
+            send_http_json(cfd, sidb_sz > 0 ? 200 : 500, sidb_sz > 0 ? "OK" : "Internal Server Error", body);
+            close(cfd);
+            return;
+        }
+
+        if (fuxi_ani_path_is_endpoint(path, "/enroll/download")) {
+            char which[32] = "";
+            (void)fuxi_enroll_query_param(path, "file", which, sizeof(which));
+            if (strcmp(which, "kb_tx2") == 0) {
+                fuxi_send_file_stream(cfd, FUXI_ENROLL_DIR "/arm64e_enroll/kb_tx2.bin");
+            } else if (strcmp(which, "sidb") == 0) {
+                fuxi_send_file_stream(cfd, FUXI_ENROLL_DIR "/arm64e_enroll/SC Info/SC Info.sidb");
+            } else if (strcmp(which, "log") == 0) {
+                fuxi_send_file_stream(cfd, FUXI_ENROLL_DIR "/wait.log");
+            } else if (strcmp(which, "sinf") == 0) {
+                char sp[PATH_MAX] = "";
+                if (fuxi_find_installed_sinf(sp, sizeof(sp))) {
+                    fuxi_send_file_stream(cfd, sp);
+                } else {
+                    send_http_json(cfd, 404, "Not Found", "{\"error\":\"no_sinf_found\"}");
+                }
+            } else {
+                send_http_json(cfd, 400, "Bad Request", "{\"error\":\"unknown_file\"}");
+            }
+            close(cfd);
+            return;
+        }
+
+        if (fuxi_ani_path_is_endpoint(path, "/enroll/cleanup")) {
+            pthread_mutex_lock(&g_enroll_mu);
+            if (g_enroll_pid > 0) {
+                (void)kill(g_enroll_pid, SIGKILL);
+                (void)waitpid(g_enroll_pid, NULL, 0);
+                g_enroll_pid = -1;
+            }
+            pthread_mutex_unlock(&g_enroll_mu);
+            [[NSFileManager defaultManager] removeItemAtPath:@(FUXI_ENROLL_DIR) error:nil];
+            send_http_json(cfd, 200, "OK", "{\"ok\":true,\"cleaned\":true}");
+            close(cfd);
+            return;
+        }
+
+        if (fuxi_ani_path_is_endpoint(path, "/v1/fairplay/status")) {
+            size_t creds = fuxi_fpdec_count_creds(RW_FPDEC_DEFAULT_CRED_DIR);
+            char jbuf[256];
+            snprintf(jbuf, sizeof(jbuf), "{\"ok\":true,\"armed\":%s,\"creds\":%zu}",
+                     creds > 0u ? "true" : "false", creds);
+            send_http_json(cfd, 200, "OK", std::string(jbuf));
+            close(cfd);
+            return;
+        }
+
+        if (fuxi_ani_path_is_endpoint(path, "/v1/fairplay/import")) {
+            if (method != "POST" || req_body.empty()) {
+                send_http_json(cfd, 400, "Bad Request", "{\"error\":\"missing_credential_body\"}");
+                close(cfd);
+                return;
+            }
+            char sel_buf[32] = "";
+            (void)fuxi_enroll_query_param(path, "selector", sel_buf, sizeof(sel_buf));
+            char saved[PATH_MAX] = "";
+            rw_fpdec_err_t ierr = fuxi_fpdec_import_cred_bytes(
+                req_body.data(), req_body.size(), RW_FPDEC_DEFAULT_CRED_DIR,
+                sel_buf[0] ? sel_buf : NULL, saved, sizeof(saved));
+            if (ierr == RW_FPDEC_OK) {
+                int afd = open("/private/var/db/fuxi-fairplay/.fpdec_armed", O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+                if (afd >= 0) close(afd);
+                os_log_error(g_log, "fuxi-anisetted: imported FairPlay credential (LAN debug) -> %{public}s", saved);
+                send_http_json(cfd, 200, "OK", "{\"ok\":true,\"armed\":true}");
+            } else {
+                char ebuf[128];
+                snprintf(ebuf, sizeof(ebuf), "{\"ok\":false,\"error\":\"%s\"}", rw_fpdec_err_str(ierr));
+                send_http_json(cfd, 400, "Bad Request", std::string(ebuf));
+            }
+            close(cfd);
+            return;
+        }
+
+        if (fuxi_ani_path_is_endpoint(path, "/v1/fairplay/scan")) {
+            struct timeval ltv = {180, 0};
+            (void)setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &ltv, sizeof(ltv));
+            rw_fpdec_stats_t st;
+            memset(&st, 0, sizeof(st));
+            rw_fpdec_err_t derr = fuxi_fpdec_scan_installed(
+                RW_FPDEC_DEFAULT_APPS_ROOT, RW_FPDEC_DEFAULT_CRED_DIR, RW_FPDEC_DEFAULT_LDID_PATH, &st);
+            os_log_error(g_log, "fuxi-anisetted: fpdec scan err=%{public}s bundles=%u dec_b=%u dec_bin=%u pages=%llu errs=%u",
+                         rw_fpdec_err_str(derr), st.bundles_scanned, st.bundles_decrypted,
+                         st.binaries_decrypted, (unsigned long long)st.pages_decrypted, st.errors);
+            char jbuf[384];
+            snprintf(jbuf, sizeof(jbuf),
+                     "{\"ok\":%s,\"bundles\":%u,\"decrypted_bundles\":%u,\"binaries_decrypted\":%u,\"pages\":%llu,\"errors\":%u}",
+                     (derr == RW_FPDEC_OK) ? "true" : "false",
+                     st.bundles_scanned, st.bundles_decrypted, st.binaries_decrypted,
+                     (unsigned long long)st.pages_decrypted, st.errors);
+            send_http_json(cfd, 200, "OK", std::string(jbuf));
+            close(cfd);
+            return;
+        }
+
+        send_http_json(cfd, 404, "Not Found", "{\"error\":\"not_found\"}");
+        close(cfd);
+    }
+}
+
+static void *
+fuxi_enroll_server_thread(void *arg)
+{
+    (void)arg;
+    int efd = socket(AF_INET, SOCK_STREAM, 0);
+    if (efd < 0) return NULL;
+    int one = 1;
+    (void)setsockopt(efd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    struct sockaddr_in sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sin_family = AF_INET;
+    sa.sin_port = htons(FUXI_ENROLL_PORT);
+    sa.sin_addr.s_addr = htonl(INADDR_ANY);
+    if (bind(efd, (struct sockaddr *)&sa, sizeof(sa)) != 0 || listen(efd, 8) != 0) {
+        os_log_error(g_log, "fuxi-anisetted: usb_debug enroll bind(0.0.0.0:%u) failed errno=%d",
+                     (unsigned)FUXI_ENROLL_PORT, errno);
+        close(efd);
+        return NULL;
+    }
+    os_log_error(g_log, "fuxi-anisetted: usb_debug FairPlay enrollment listener active on 0.0.0.0:%u",
+                 (unsigned)FUXI_ENROLL_PORT);
+    while (!g_stop) {
+        struct pollfd pfd = { efd, POLLIN, 0 };
+        int pr = poll(&pfd, 1, 1000);
+        if (pr <= 0) continue;
+        int cfd = accept(efd, NULL, NULL);
+        if (cfd < 0) continue;
+        fuxi_enroll_handle_client(cfd);
+    }
+    close(efd);
+    return NULL;
+}
+
 int
 main(int argc, char **argv)
 {
@@ -2340,6 +3007,15 @@ main(int argc, char **argv)
             if (afd >= 0) close(afd);
             os_log_error(g_log, "fuxi-anisetted: FairPlay decryptor armed (%{public}s)", RW_FPDEC_DEFAULT_CRED_DIR);
         }
+    }
+
+    if (fuxi_is_usb_debug_boot()) {
+        pthread_t etid;
+        pthread_attr_t eattr;
+        pthread_attr_init(&eattr);
+        pthread_attr_setdetachstate(&eattr, PTHREAD_CREATE_DETACHED);
+        (void)pthread_create(&etid, &eattr, fuxi_enroll_server_thread, NULL);
+        pthread_attr_destroy(&eattr);
     }
 
     int lfd = socket(AF_INET, SOCK_STREAM, 0);
