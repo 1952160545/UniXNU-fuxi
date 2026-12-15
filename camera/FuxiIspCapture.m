@@ -488,6 +488,7 @@ static NSDictionary *fuxi_stream_supported_properties(void) {
         @"ExposureMode": fuxi_prop_desc(@"Number", @"ReadWrite"),
         @"FocusMode": fuxi_prop_desc(@"Number", @"ReadWrite"),
         @"WhiteBalanceMode": fuxi_prop_desc(@"Number", @"ReadWrite"),
+        @"FlashMode": fuxi_prop_desc(@"String", @"ReadWrite"),
         @"AEStability": fuxi_prop_desc(@"Number", @"ReadWrite"),
         @"AEConvergenceSpeed": fuxi_prop_desc(@"Number", @"ReadWrite"),
         @"ExposureBias": fuxi_prop_desc(@"Number", @"ReadWrite"),
@@ -718,7 +719,7 @@ static CVPixelBufferRef fuxi_create_filled_pixel_buffer(FuxiStreamStorage *st,
                     if (minCount > maxBufs) maxBufs = minCount;
                 }
             }
-            if (maxBufs > 8u) maxBufs = 8u;
+            if (maxBufs > 6u) maxBufs = 6u;
             NSDictionary *aux = @{
                 (__bridge NSString *)kCVPixelBufferPoolAllocationThresholdKey: @(maxBufs),
             };
@@ -985,6 +986,9 @@ static void fuxi_deliver_frame(FuxiStreamStorage *st, bool stillOnly, NSDictiona
                                  (b2 >= 32 && b2 < 127) ? (char)b2 : '?',
                                  (b3 >= 32 && b3 < 127) ? (char)b3 : '?',
                                  pbW, pbH, pbPlanar, pbPlanes, pool != NULL ? 1 : 0);
+                }
+                if (stillOnly && pool) {
+                    CVPixelBufferPoolFlush(pool, kCVPixelBufferPoolFlushExcessBuffers);
                 }
             }
         }
@@ -1275,6 +1279,13 @@ static OSStatus fuxi_stream_copy_property(FuxiBaseObjectRef obj, CFStringRef key
             val = found ? CFRetain(found) : CFBridgingRetain(@2);
         } else {
             val = CFBridgingRetain(@2);
+        }
+    } else if ([k isEqualToString:@"FlashMode"]) {
+        if (st->extraProps && CFDictionaryContainsKey((CFDictionaryRef)st->extraProps, key)) {
+            CFTypeRef found = CFDictionaryGetValue((CFDictionaryRef)st->extraProps, key);
+            val = found ? CFRetain(found) : CFBridgingRetain(@"ForceFlashOff");
+        } else {
+            val = CFBridgingRetain(@"ForceFlashOff");
         }
     } else if ([k isEqualToString:@"FrameMetadataEnabled"]) {
         if (st->extraProps && CFDictionaryContainsKey((CFDictionaryRef)st->extraProps, key)) {
@@ -1601,6 +1612,7 @@ static OSStatus fuxi_stream_set_property(FuxiBaseObjectRef obj, CFStringRef key,
                [k isEqualToString:@"ExposureMode"] ||
                [k isEqualToString:@"FocusMode"] ||
                [k isEqualToString:@"WhiteBalanceMode"] ||
+               [k isEqualToString:@"FlashMode"] ||
                [k isEqualToString:@"AEStability"] ||
                [k isEqualToString:@"AEConvergenceSpeed"] ||
                [k isEqualToString:@"ExposureBias"] ||

@@ -39,6 +39,7 @@ static const char *const kDefaultProcesses[] = {
     "hapticd", "mediaplaybackd", "AudioConverterService", "voicememod",
     "cameracaptured", "Camera", "Photos", "MobileSlideShow", "assetsd", "Files", "Weather", "weatherd", "backboardd",
     "AppStore", "appstored", "itunesstored", "jetpackassetd",
+    "Music", "amsengagementd", "storekitd", "itunescloudd",
     "Journal", "Podcasts", "MobileStore", "Freeform", "Translate",
     "Setup", "budd", "mobileactivationd", "purplebuddy",
     "akd", "Preferences", "accountsd", "appleaccountd",
@@ -142,12 +143,12 @@ static bool urgent(const char *text)
         "fuxi-camera-hal", "ISPCapture", "ISP.mediacapture", "BWFigCapture", "FigCapture",
         "[fuxi-metal-refuse]", "native-metal:", "protection",
         "Activation", "activation", "Buddy", "buddy", "Setup", "Passcode", "passcode", "Biometric", "Pearl", "Keybag",
-        "FuxiAppleID", "AARequest", "AAResponse", "AAAbsintheSigner", "AKURLSessHdrs", "AKSessionHeaders",
+        "FuxiAppleID", "FuxiStore", "AARequest", "AAResponse", "AAAbsintheSigner", "AKURLSessHdrs", "AKSessionHeaders",
         "AKAnisette", "AIASSession", "WireReq", "fuxi-anisetted", "anisette", "AuthKit", "AppleAccount", "GrandSlam",
         "AKAuthentication", "authkit", "fairplay",
         "PencilKit", "InstalledApps", "SettingsHost", "AppSystemSettings",
         "AMSBag", "AMSError", "Journaling", "Moments", "Freeform", "Podcasts", "MobileStore", "Translate",
-        "AppStore", "appstored", "itunesstored", "jetpackassetd", "Weather", "weatherd", "kbsync", "Keybag", "Mescal", "FairPlay",
+        "AppStore", "appstored", "itunesstored", "jetpackassetd", "Music", "amsengagementd", "storekitd", "itunescloudd", "Weather", "weatherd", "kbsync", "Keybag", "Mescal", "FairPlay",
     };
     for (unsigned i = 0; i < sizeof words / sizeof words[0]; ++i) if (strstr(text, words[i])) return true;
     return false;

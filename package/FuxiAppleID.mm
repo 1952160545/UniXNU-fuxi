@@ -1538,26 +1538,10 @@ static id fuxi_ns_sess_data_task_auth(id self, SEL _cmd, NSURLRequest *req) {
 
 static void fuxi_sapd_log(NSString *msg) {
     if (!msg.length) return;
-    NSData *payload = [msg dataUsingEncoding:NSUTF8StringEncoding];
-    if (!payload.length) return;
-    int fd = socket(AF_INET, SOCK_STREAM, 0);
-    if (fd < 0) return;
-    struct timeval tv = {2, 0};
-    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
-    struct sockaddr_in addr = {};
-    addr.sin_family = AF_INET;
-    addr.sin_port = htons(8099);
-    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) == 0) {
-        char hdr[256];
-        int hl = snprintf(hdr, sizeof(hdr),
-                          "POST /log HTTP/1.1\r\nHost: 127.0.0.1:8099\r\nContent-Length: %lu\r\nConnection: close\r\n\r\n",
-                          (unsigned long)payload.length);
-        (void)send(fd, hdr, (size_t)hl, 0);
-        (void)send(fd, payload.bytes, payload.length, 0);
+    static uint32_t sLogCnt = 0;
+    if (__atomic_fetch_add(&sLogCnt, 1u, __ATOMIC_RELAXED) < 40u) {
+        os_log_error(gLog, "FuxiStore: %{public}@", msg);
     }
-    close(fd);
 }
 
 static NSDictionary *fuxi_anisetted_get_json(NSString *path) {
@@ -1782,22 +1766,40 @@ static BOOL fuxi_ams_promise_finish_err(id self, SEL _cmd, NSError *err) {
     return ((BOOL (*)(id, SEL, NSError *))gOrigAmsPromiseFinishErr)(self, _cmd, err);
 }
 
+static int64_t fuxi_monotonic_ms(void);
+static int64_t gSapdDeadUntilMs = 0;
+static bool gSapdWasUp = false;
+
+static bool fuxi_sapd_available(void) {
+    int64_t nowMs = fuxi_monotonic_ms();
+    int64_t deadUntil = __atomic_load_n(&gSapdDeadUntilMs, __ATOMIC_RELAXED);
+    if (nowMs < deadUntil) return false;
+    return __atomic_load_n(&gSapdWasUp, __ATOMIC_RELAXED);
+}
+
 static NSData *fuxi_sapd_sign(NSData *payload) {
     if (!payload) return nil;
+    int64_t nowMs = fuxi_monotonic_ms();
+    if (nowMs < __atomic_load_n(&gSapdDeadUntilMs, __ATOMIC_RELAXED)) {
+        return nil;
+    }
     int fd = socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0) return nil;
-    struct timeval tv = {20, 0};
-    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    struct timeval tv = {0, 150000};
     setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
     struct sockaddr_in addr = {};
     addr.sin_family = AF_INET;
     addr.sin_port = htons(8099);
     addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
-        os_log(gLog, "FuxiMescal: sapd connect(127.0.0.1:8099) failed errno=%d", errno);
+        __atomic_store_n(&gSapdWasUp, false, __ATOMIC_RELAXED);
+        __atomic_store_n(&gSapdDeadUntilMs, nowMs + 60000LL, __ATOMIC_RELAXED);
         close(fd);
         return nil;
     }
+    __atomic_store_n(&gSapdWasUp, true, __ATOMIC_RELAXED);
+    struct timeval rtv = {10, 0};
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &rtv, sizeof(rtv));
     char hdr[256];
     int hl = snprintf(hdr, sizeof(hdr),
                       "POST /sign HTTP/1.1\r\nHost: 127.0.0.1:8099\r\nContent-Type: application/octet-stream\r\nContent-Length: %lu\r\nConnection: close\r\n\r\n",
@@ -1853,16 +1855,19 @@ typedef id (*FuxiObjcAllocFn)(id, SEL) __attribute__((ns_returns_retained));
 
 __attribute__((ns_returns_retained))
 static id fuxi_mescal_fp_init(__attribute__((ns_consumed)) id self, SEL _cmd, NSInteger type, id logKey, NSError *__autoreleasing *err) {
-    if (gOrigMescalFpInit) {
-        NSError *e = nil;
-        id res = ((FuxiFpInitFn)gOrigMescalFpInit)(self, _cmd, type, logKey, &e);
-        if (res) {
-            if (err) *err = e;
-            return res;
+    (void)type;
+    (void)logKey;
+    /* Without hardware FairPlay (fairplayd.H2 disabled), only synthesize a stub signer if
+     * loopback sapd is actually up. Otherwise return nil cleanly so AMSMescalSession treats
+     * Mescal as unavailable instead of priming a dead stub that fails every request with 204. */
+    if (!fuxi_sapd_available()) {
+        if (err) {
+            *err = [NSError errorWithDomain:@"AMSErrorDomain" code:204
+                                   userInfo:@{ NSLocalizedDescriptionKey: @"FairPlay Mescal unavailable" }];
         }
+        return nil;
     }
     if (err) *err = nil;
-    os_log(gLog, "FuxiAppleID: AMSMescalFairPlay init failed -> bare stub signer");
     Class cls = objc_getClass("AMSMescalFairPlay");
     if (!cls) return nil;
     id stub = ((FuxiObjcAllocFn)objc_msgSend)((id)cls, sel_registerName("alloc"));
@@ -1996,6 +2001,11 @@ static bool fuxi_is_appstore_proc(void) {
     return p && !strcmp(p, "AppStore");
 }
 
+static bool fuxi_is_media_client_proc(void) {
+    const char *p = getprogname();
+    return p && (!strcmp(p, "AppStore") || !strcmp(p, "Music") || !strcmp(p, "Podcasts"));
+}
+
 static bool fuxi_is_accountsd_proc(void) {
     const char *p = getprogname();
     return p && !strcmp(p, "accountsd");
@@ -2040,7 +2050,7 @@ static void fuxi_capture_api_token(NSData *data) {
         }
         pthread_mutex_unlock(&gApiTokenMu);
         if (changed) {
-            os_log(gLog, "FuxiAppleID: captured storefront apiToken (%zu chars)", bestLen);
+            os_log_error(gLog, "FuxiAppleID: captured storefront apiToken (%zu chars)", bestLen);
         }
     }
 }
@@ -2052,7 +2062,9 @@ static id fuxi_make_media_token(void) {
     pthread_mutex_lock(&gApiTokenMu);
     strlcpy(buf, gApiToken, sizeof(buf));
     pthread_mutex_unlock(&gApiTokenMu);
-    NSString *tokStr = buf[0] ? [NSString stringWithUTF8String:buf] : @"fuxi-media-token";
+    if (buf[0] == '\0') return nil; /* Never send a fake Bearer token -> HTTP 401 */
+    NSString *tokStr = [NSString stringWithUTF8String:buf];
+    if (!tokStr.length) return nil;
     NSDate *exp = [NSDate dateWithTimeIntervalSinceNow:36000.0];
     typedef id (*FuxiMediaTokInitFn)(__attribute__((ns_consumed)) id, SEL, id, id, double, BOOL) __attribute__((ns_returns_retained));
     id alloc = ((FuxiObjcAllocFn)objc_msgSend)((id)tokCls, sel_registerName("alloc"));
@@ -2232,7 +2244,7 @@ static void fuxi_store_sess_create(id self, SEL _cmd, id req, unsigned long long
 
 static id fuxi_store_fetch_media_token(id self, SEL _cmd) {
     if (!gOrigFetchMediaToken) return nil;
-    if (!fuxi_is_appstore_proc()) {
+    if (!fuxi_is_media_client_proc()) {
         return ((id (*)(id, SEL))gOrigFetchMediaToken)(self, _cmd);
     }
     Class mutCls = objc_getClass("AMSMutablePromise");
@@ -2344,6 +2356,116 @@ static id fuxi_bag_value_for_key_priv(id self, SEL _cmd, id key, NSUInteger valu
         if (frozen) return frozen;
     }
     return r;
+}
+
+// ============================================================================
+// 5B. FairPlay Daemon / XPC / Subscription Fast-Fail Guards (Redwood-aligned)
+// ============================================================================
+static BOOL gHookedFpCtxId, gHookedKbFpCtx, gHookedKbFpCtxSwift, gHookedKbImportDiv;
+static BOOL gHookedSsFpDevType, gHookedSsvSubEnum, gHookedSsvSubStatus, gHookedSsvSubStop;
+static BOOL gHookedSsvSubImp1, gHookedSsvSubImp2, gHookedSsvSubGenBag, gHookedSsvSapInit;
+static BOOL gHookedFpXpcInitMach;
+static IMP gOrigFpXpcInitMach;
+
+static uint32_t fuxi_ams_fp_ctx_id(id self, SEL _cmd, NSError *__autoreleasing *err) {
+    (void)self; (void)_cmd;
+    if (err) {
+        *err = [NSError errorWithDomain:@"AMSErrorDomain" code:204
+                               userInfo:@{ NSLocalizedDescriptionKey: @"FairPlay context unavailable" }];
+    }
+    return 0u;
+}
+static id fuxi_kb_fp_ctx(id self, SEL _cmd, NSError *__autoreleasing *err) {
+    (void)self; (void)_cmd;
+    if (err) {
+        *err = [NSError errorWithDomain:@"AMSErrorDomain" code:204
+                               userInfo:@{ NSLocalizedDescriptionKey: @"FairPlay keybag unavailable" }];
+    }
+    return nil;
+}
+static BOOL fuxi_kb_import_div(id self, SEL _cmd, id data, NSError *__autoreleasing *err) {
+    (void)self; (void)_cmd; (void)data;
+    if (err) {
+        *err = [NSError errorWithDomain:@"AMSErrorDomain" code:204
+                               userInfo:@{ NSLocalizedDescriptionKey: @"FairPlay diversity bag unavailable" }];
+    }
+    return NO;
+}
+static id fuxi_ss_fp_devtype(id self, SEL _cmd) {
+    (void)self; (void)_cmd;
+    return fuxi_is_accountsd_proc() ? nil : @"FUXI-STORE-CLIENT";
+}
+static void fuxi_ssv_sub_enum(id self, SEL _cmd, id block) {
+    (void)self; (void)_cmd; (void)block;
+}
+static id fuxi_ssv_sub_status(id self, SEL _cmd, unsigned long long uid) {
+    (void)self; (void)_cmd; (void)uid;
+    return nil;
+}
+static BOOL fuxi_ssv_sub_stop(id self, SEL _cmd, NSError *__autoreleasing *err) {
+    (void)self; (void)_cmd;
+    if (err) {
+        *err = [NSError errorWithDomain:@"SSVFairPlayErrorDomain" code:-1
+                               userInfo:@{ NSLocalizedDescriptionKey: @"FairPlay unavailable" }];
+    }
+    return NO;
+}
+static BOOL fuxi_ssv_sub_imp1(id self, SEL _cmd, id data, NSError *__autoreleasing *err) {
+    (void)self; (void)_cmd; (void)data;
+    if (err) {
+        *err = [NSError errorWithDomain:@"SSVFairPlayErrorDomain" code:-1
+                               userInfo:@{ NSLocalizedDescriptionKey: @"FairPlay unavailable" }];
+    }
+    return NO;
+}
+static BOOL fuxi_ssv_sub_imp2(id self, SEL _cmd, id data, id lease, NSError *__autoreleasing *err) {
+    (void)self; (void)_cmd; (void)data; (void)lease;
+    if (err) {
+        *err = [NSError errorWithDomain:@"SSVFairPlayErrorDomain" code:-1
+                               userInfo:@{ NSLocalizedDescriptionKey: @"FairPlay unavailable" }];
+    }
+    return NO;
+}
+static BOOL fuxi_ssv_sub_genbag(id self, SEL _cmd, unsigned long long uid, unsigned int tx,
+                                id mid, NSData *__autoreleasing *outBag, NSError *__autoreleasing *err) {
+    (void)self; (void)_cmd; (void)uid; (void)tx; (void)mid;
+    if (outBag) *outBag = nil;
+    if (err) {
+        *err = [NSError errorWithDomain:@"SSVFairPlayErrorDomain" code:-1
+                               userInfo:@{ NSLocalizedDescriptionKey: @"FairPlay unavailable" }];
+    }
+    return NO;
+}
+__attribute__((ns_returns_retained))
+static id fuxi_ssv_sap_ctx_init(__attribute__((ns_consumed)) id self, SEL _cmd, NSInteger version) {
+    (void)self; (void)_cmd; (void)version;
+    return nil;
+}
+typedef id (*FuxiXpcInitMachFn)(__attribute__((ns_consumed)) id, SEL, id, NSUInteger) __attribute__((ns_returns_retained));
+typedef id (*FuxiXpcInitEpFn)(__attribute__((ns_consumed)) id, SEL, id) __attribute__((ns_returns_retained));
+__attribute__((ns_returns_retained))
+static id fuxi_fp_xpc_init_mach(__attribute__((ns_consumed)) id self, SEL _cmd, id serviceName, NSUInteger options) {
+    const char *svc = [serviceName isKindOfClass:NSString.class] ? [(NSString *)serviceName UTF8String] : NULL;
+    if (svc && (strstr(svc, "fairplayd") != NULL || strstr(svc, "FairPlay") != NULL)) {
+        Class listenerCls = objc_getClass("NSXPCListener");
+        SEL sAnon = sel_registerName("anonymousListener");
+        SEL sEp = sel_registerName("endpoint");
+        SEL sInitEp = sel_registerName("initWithListenerEndpoint:");
+        SEL sInv = sel_registerName("invalidate");
+        if (listenerCls && [(id)listenerCls respondsToSelector:sAnon] && [self respondsToSelector:sInitEp]) {
+            id listener = ((id (*)(id, SEL))objc_msgSend)((id)listenerCls, sAnon);
+            id ep = (listener && [listener respondsToSelector:sEp])
+                ? ((id (*)(id, SEL))objc_msgSend)(listener, sEp) : nil;
+            if (ep) {
+                id conn = ((FuxiXpcInitEpFn)objc_msgSend)(self, sInitEp, ep);
+                if ([listener respondsToSelector:sInv]) ((void (*)(id, SEL))objc_msgSend)(listener, sInv);
+                if (conn && [conn respondsToSelector:sInv]) ((void (*)(id, SEL))objc_msgSend)(conn, sInv);
+                return conn;
+            }
+            if (listener && [listener respondsToSelector:sInv]) ((void (*)(id, SEL))objc_msgSend)(listener, sInv);
+        }
+    }
+    return gOrigFpXpcInitMach ? ((FuxiXpcInitMachFn)gOrigFpXpcInitMach)(self, _cmd, serviceName, options) : nil;
 }
 
 // ============================================================================
@@ -2630,6 +2752,26 @@ static void fuxi_install_hooks(void) {
             Class urlRes = objc_getClass("AMSURLResult");
             fuxi_swizzle_any(urlRes, "data", (IMP)fuxi_store_result_data, &gOrigResultData, &gHookedResultData, "-[AMSURLResult data] (iconArtwork)");
         }
+
+        Class fpCtx = objc_getClass("AMSFairPlayContext");
+        fuxi_swizzle_any(fpCtx, "fairplayContextIDWithError:", (IMP)fuxi_ams_fp_ctx_id, NULL, &gHookedFpCtxId, "-[AMSFairPlayContext fairplayContextIDWithError:]");
+        Class amsKb = objc_getClass("AMSKeybag");
+        fuxi_swizzle_any(amsKb, "fairplayContextWithError:", (IMP)fuxi_kb_fp_ctx, NULL, &gHookedKbFpCtx, "-[AMSKeybag fairplayContextWithError:]");
+        fuxi_swizzle_any(amsKb, "fairplayContextWithErrorForSwift:", (IMP)fuxi_kb_fp_ctx, NULL, &gHookedKbFpCtxSwift, "-[AMSKeybag fairplayContextWithErrorForSwift:]");
+        fuxi_swizzle_any(amsKb, "importDiversityBagWithData:error:", (IMP)fuxi_kb_import_div, NULL, &gHookedKbImportDiv, "-[AMSKeybag importDiversityBagWithData:error:]");
+        Class ssDev = objc_getClass("SSDevice");
+        fuxi_swizzle_any(ssDev, "_fairPlayDeviceTypeString", (IMP)fuxi_ss_fp_devtype, NULL, &gHookedSsFpDevType, "-[SSDevice _fairPlayDeviceTypeString]");
+        Class ssvSub = objc_getClass("SSVFairPlaySubscriptionController");
+        fuxi_swizzle_any(ssvSub, "_enumerateSubscriptionInfoUsingBlock:", (IMP)fuxi_ssv_sub_enum, NULL, &gHookedSsvSubEnum, "-[SSVFairPlaySubscriptionController _enumerateSubscriptionInfoUsingBlock:]");
+        fuxi_swizzle_any(ssvSub, "subscriptionStatusForAccountUniqueIdentifier:", (IMP)fuxi_ssv_sub_status, NULL, &gHookedSsvSubStatus, "-[SSVFairPlaySubscriptionController subscriptionStatusForAccountUniqueIdentifier:]");
+        fuxi_swizzle_any(ssvSub, "stopSubscriptionLease:", (IMP)fuxi_ssv_sub_stop, NULL, &gHookedSsvSubStop, "-[SSVFairPlaySubscriptionController stopSubscriptionLease:]");
+        fuxi_swizzle_any(ssvSub, "importSubscriptionKeyBagData:returningError:", (IMP)fuxi_ssv_sub_imp1, NULL, &gHookedSsvSubImp1, "-[SSVFairPlaySubscriptionController importSubscriptionKeyBagData:returningError:]");
+        fuxi_swizzle_any(ssvSub, "importSubscriptionKeyBagData:leaseInfoData:returningError:", (IMP)fuxi_ssv_sub_imp2, NULL, &gHookedSsvSubImp2, "-[SSVFairPlaySubscriptionController importSubscriptionKeyBagData:leaseInfoData:returningError:]");
+        fuxi_swizzle_any(ssvSub, "generateSubscriptionBagRequestWithAccountUniqueIdentifier:transactionType:machineIDData:returningSubscriptionBagData:error:", (IMP)fuxi_ssv_sub_genbag, NULL, &gHookedSsvSubGenBag, "-[SSVFairPlaySubscriptionController generateSubscriptionBagRequest...]");
+        Class ssvSap = objc_getClass("SSVFairPlaySAPContext");
+        fuxi_swizzle_any(ssvSap, "initWithSAPVersion:", (IMP)fuxi_ssv_sap_ctx_init, NULL, &gHookedSsvSapInit, "-[SSVFairPlaySAPContext initWithSAPVersion:]");
+        Class xpcCls = objc_getClass("NSXPCConnection");
+        fuxi_swizzle_any(xpcCls, "initWithMachServiceName:options:", (IMP)fuxi_fp_xpc_init_mach, &gOrigFpXpcInitMach, &gHookedFpXpcInitMach, "-[NSXPCConnection initWithMachServiceName:options:] (fairplayd guard)");
     }
 
     os_unfair_lock_unlock(&gLock);
@@ -2756,7 +2898,9 @@ __attribute__((constructor)) static void fuxi_appleid_init(void) {
     } else if (!strcmp(prog, "appstored") || !strcmp(prog, "itunesstored") ||
                !strcmp(prog, "amsaccountsd") || !strcmp(prog, "AppStore") ||
                !strcmp(prog, "jetpackassetd") || !strcmp(prog, "MobileStore") ||
-               !strcmp(prog, "Podcasts")) {
+               !strcmp(prog, "Podcasts") || !strcmp(prog, "Music") ||
+               !strcmp(prog, "amsengagementd") || !strcmp(prog, "storekitd") ||
+               !strcmp(prog, "itunescloudd")) {
         gRoles = kRoleKeychain | kRoleBagShim | kRoleFairPlayUA | kRoleAnisette | kRoleMescal | kRoleStoreCatalog;
     } else if (!strcmp(prog, "appleaccountd")) {
         gRoles = kRoleKeychain | kRoleAbsinthe | kRoleAnisette;
@@ -2766,7 +2910,7 @@ __attribute__((constructor)) static void fuxi_appleid_init(void) {
         gRoles = kRoleKeychain | kRoleAbsinthe | kRoleAnisette;
     }
     if (gRoles != kRoleNone) {
-        os_log(gLog, "FuxiAppleID: loaded in %{public}s roles=0x%x", prog, gRoles);
+        os_log_error(gLog, "FuxiAppleID: loaded in %{public}s roles=0x%x", prog, gRoles);
         fuxi_install_hooks();
         _dyld_register_func_for_add_image(fuxi_image_added);
     }
