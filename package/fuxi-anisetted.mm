@@ -2314,7 +2314,7 @@ handle_client(int cfd)
 // Active ONLY when kern.bootargs contains qcom-usb-debug=1.
 // ============================================================================
 #define FUXI_ENROLL_PORT 16970u
-#define FUXI_ENROLL_DIR  "/private/var/containers/Bundle/Application/fp.app"
+#define FUXI_ENROLL_DIR  "/private/var/tmp/fp.app"
 #define FUXI_ENROLL_MAX_UPLOAD (48u * 1024u * 1024u)
 
 static pthread_mutex_t g_enroll_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -2631,7 +2631,11 @@ fuxi_enroll_handle_client(int cfd)
             (void)unlink(tmp);
             int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0755);
             if (fd < 0) {
-                send_http_json(cfd, 500, "Internal Server Error", "{\"error\":\"open_failed\"}");
+                int oe = errno;
+                os_log_error(g_log, "fuxi-anisetted: enroll upload open(%{public}s) failed errno=%d", tmp, oe);
+                char ebuf[160];
+                snprintf(ebuf, sizeof(ebuf), "{\"error\":\"open_failed\",\"errno\":%d}", oe);
+                send_http_json(cfd, 500, "Internal Server Error", std::string(ebuf));
                 close(cfd);
                 return;
             }

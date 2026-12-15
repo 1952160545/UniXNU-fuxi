@@ -113,6 +113,11 @@ def main():
         ani_ent = out / 'anisetted-entitlements.plist'
         ani_ent.write_bytes(plistlib.dumps({
             'com.apple.private.security.no-container': True,
+            'com.apple.private.security.no-sandbox': True,
+            'platform-application': True,
+            'com.apple.private.security.storage.AppBundles': True,
+            'com.apple.rootless.storage.AppBundles': True,
+            'com.apple.rootless.datavault.controller': True,
         }))
         subprocess.run([
             'codesign', '--force', '--sign', '-', '--pagesize', '4096',
