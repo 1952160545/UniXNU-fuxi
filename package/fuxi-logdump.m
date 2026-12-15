@@ -38,7 +38,7 @@ static const char *const kDefaultProcesses[] = {
     "audiomxd", "VirtualAudio", "mediaserverd",
     "hapticd", "mediaplaybackd", "AudioConverterService", "voicememod",
     "cameracaptured", "Camera", "Photos", "MobileSlideShow", "assetsd", "Files", "Weather", "weatherd", "backboardd",
-    "AppStore", "appstored", "itunesstored",
+    "AppStore", "appstored", "itunesstored", "jetpackassetd",
     "Journal", "Podcasts", "MobileStore", "Freeform", "Translate",
     "Setup", "budd", "mobileactivationd", "purplebuddy",
     "akd", "Preferences", "accountsd", "appleaccountd",
@@ -147,7 +147,7 @@ static bool urgent(const char *text)
         "AKAuthentication", "authkit", "fairplay",
         "PencilKit", "InstalledApps", "SettingsHost", "AppSystemSettings",
         "AMSBag", "AMSError", "Journaling", "Moments", "Freeform", "Podcasts", "MobileStore", "Translate",
-        "AppStore", "appstored", "itunesstored", "Weather", "weatherd", "kbsync", "Keybag", "Mescal", "FairPlay",
+        "AppStore", "appstored", "itunesstored", "jetpackassetd", "Weather", "weatherd", "kbsync", "Keybag", "Mescal", "FairPlay",
     };
     for (unsigned i = 0; i < sizeof words / sizeof words[0]; ++i) if (strstr(text, words[i])) return true;
     return false;
