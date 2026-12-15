@@ -4,7 +4,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 index 2467b24..a7f393b 100644
 --- a/bsd/kern/kern_exec.c
 +++ b/bsd/kern/kern_exec.c
-@@ -2044,6 +2044,68 @@ grade:
+@@ -2044,6 +2044,69 @@ grade:
  	}
  #endif
  
@@ -48,6 +48,7 @@ index 2467b24..a7f393b 100644
 +							"/AppStore.app/AppStore",
 +							"/Preferences.app/Preferences",
 +							"/MobileStore.app/MobileStore",
++							"/MobileStore",
 +							"/Podcasts.app/Podcasts",
 +							"/Music.app/Music",
 +							"/jetpackassetd",

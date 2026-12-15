@@ -1732,15 +1732,25 @@ static OSStatus fuxi_stream_stop(FuxiBaseObjectRef obj) {
 
     NSDictionary *configsSnap = nil;
     NSDictionary *poolsSnap = nil;
+    dispatch_queue_t qSnap = nil;
     os_unfair_lock_lock(&st->lock);
     bool wasRunning = st->running;
     fuxi_stream_stop_timer_locked(st);
+    st->filledCacheCount = 0u;
+    st->filledCacheCursor = 0u;
     configsSnap = st->outputConfigs ? [(__bridge NSDictionary *)st->outputConfigs copy] : nil;
     poolsSnap = st->bufferPools ? [(__bridge NSDictionary *)st->bufferPools copy] : nil;
+    qSnap = st->queue ? (__bridge dispatch_queue_t)st->queue : nil;
     os_unfair_lock_unlock(&st->lock);
 
     if (wasRunning) {
         fuxi_flush_dict_pools(configsSnap, poolsSnap);
+        if (qSnap) {
+            /* Also flush after any in-flight frame callback on st->queue finishes returning its buffer. */
+            dispatch_async(qSnap, ^{
+                fuxi_flush_dict_pools(configsSnap, poolsSnap);
+            });
+        }
         fuxi_cam_log("stream(%s) STOP frames=%llu (sess=%llu hits=%llu poolDrops=%llu noPool=%llu)",
                      st->isFront ? "Front-WHITE" : "Back-BLUE",
                      (unsigned long long)__atomic_load_n(&st->framesSent, __ATOMIC_RELAXED),

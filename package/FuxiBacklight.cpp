@@ -31,6 +31,7 @@ extern "C" void fuxi_gpu_display_power(bool on);
 extern "C" void fuxi_wifi_display_power(bool on);
 static volatile uint32_t gLastLit = 0x43e;
 static volatile bool gDisplayPowered = true;
+static volatile uint64_t gDisplayOnTs = 0;
 static volatile bool gSliderAuthoritative = false;
 static volatile bool gReqScheduled = false;
 static volatile bool gForceSend = false;
@@ -269,7 +270,9 @@ public:
         }
         publishCalibration();
         publish(level);
-        setProperty("displayOnContinuousTimestamp", (unsigned long long)mach_continuous_time(), 64);
+        const uint64_t bootTs = mach_continuous_time();
+        __atomic_store_n(&gDisplayOnTs, bootTs, __ATOMIC_RELEASE);
+        setProperty("displayOnContinuousTimestamp", (unsigned long long)bootTs, 64);
         __atomic_store_n(&gInstance, this, __ATOMIC_RELEASE);
         registerService();
         native_backlight_stats[0] = impersonated ? 4 : 3;
@@ -285,7 +288,11 @@ public:
             fuxi_wifi_display_power(true);
             uint32_t restore = __atomic_load_n(&gLastLit, __ATOMIC_ACQUIRE);
             if (restore < kMinLevel) restore = 0x43e;
-            setProperty("displayOnContinuousTimestamp", (unsigned long long)mach_continuous_time(), 64);
+            if (!wasOn || !__atomic_load_n(&gDisplayOnTs, __ATOMIC_ACQUIRE)) {
+                const uint64_t wakeTs = mach_continuous_time();
+                __atomic_store_n(&gDisplayOnTs, wakeTs, __ATOMIC_RELEASE);
+                setProperty("displayOnContinuousTimestamp", (unsigned long long)wakeTs, 64);
+            }
             publish(restore);
             __atomic_store_n(&gForceSend, true, __ATOMIC_RELEASE);
             __atomic_store_n(&gRequest, 1ull << 63 | (uint64_t)restore << 16, __ATOMIC_RELEASE);
@@ -310,7 +317,12 @@ public:
         if (!__atomic_load_n(&gDisplayPowered, __ATOMIC_ACQUIRE)) {
             const_cast<FuxiBacklight *>(this)->onDisplayPower(true);
         }
-        return OSNumber::withNumber((unsigned long long)mach_continuous_time(), 64);
+        uint64_t ts = __atomic_load_n(&gDisplayOnTs, __ATOMIC_ACQUIRE);
+        if (!ts) {
+            ts = mach_continuous_time();
+            __atomic_store_n(&gDisplayOnTs, ts, __ATOMIC_RELEASE);
+        }
+        return OSNumber::withNumber((unsigned long long)ts, 64);
     }
     OSObject *copyProperty(const char *aKey) const override {
         if (aKey && !strcmp(aKey, "displayOnContinuousTimestamp")) return copyDisplayTimestamp();
@@ -382,7 +394,9 @@ public:
                 fuxi_cpufreq_display_power(true);
                 fuxi_gpu_display_power(true);
                 fuxi_wifi_display_power(true);
-                setProperty("displayOnContinuousTimestamp", (unsigned long long)mach_continuous_time(), 64);
+                const uint64_t wakeTs = mach_continuous_time();
+                __atomic_store_n(&gDisplayOnTs, wakeTs, __ATOMIC_RELEASE);
+                setProperty("displayOnContinuousTimestamp", (unsigned long long)wakeTs, 64);
             }
         } else if (__atomic_load_n(&gSliderAuthoritative, __ATOMIC_ACQUIRE)) {
             return kIOReturnSuccess;
@@ -404,7 +418,6 @@ public:
         if (goal == 0 && powered) {
             uint32_t keep = __atomic_load_n(&gLastLit, __ATOMIC_ACQUIRE);
             if (keep < kMinLevel) keep = 0x43e;
-            setProperty("displayOnContinuousTimestamp", (unsigned long long)mach_continuous_time(), 64);
             publish(keep);
             return kIOReturnSuccess;
         }

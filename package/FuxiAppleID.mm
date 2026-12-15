@@ -997,25 +997,31 @@ static NSURLRequest *fuxi_apply_wire_headers(NSURLRequest *req) {
     return mreq;
 }
 
+static NSURLRequest *fuxi_rewrite_amp_request(NSURLRequest *req);
+
 static NSURLSessionDataTask *fuxi_ns_data_task(id self, SEL _cmd, NSURLRequest *req) {
     NSURLRequest *patched = fuxi_apply_wire_headers(req);
+    if (gRoles & kRoleStoreCatalog) patched = fuxi_rewrite_amp_request(patched);
     return ((NSURLSessionDataTask *(*)(id, SEL, NSURLRequest *))gOrigNsDataTask)(self, _cmd, patched);
 }
 
 static NSURLSessionDataTask *fuxi_ns_data_task_comp(id self, SEL _cmd, NSURLRequest *req,
                                                     void (^completion)(NSData *, NSURLResponse *, NSError *)) {
     NSURLRequest *patched = fuxi_apply_wire_headers(req);
+    if (gRoles & kRoleStoreCatalog) patched = fuxi_rewrite_amp_request(patched);
     return ((NSURLSessionDataTask *(*)(id, SEL, NSURLRequest *, void (^)(NSData *, NSURLResponse *, NSError *)))gOrigNsDataTaskComp)(self, _cmd, patched, completion);
 }
 
 static NSURLSessionDataTask *fuxi_ns_local_data_task(id self, SEL _cmd, NSURLRequest *req) {
     NSURLRequest *patched = fuxi_apply_wire_headers(req);
+    if (gRoles & kRoleStoreCatalog) patched = fuxi_rewrite_amp_request(patched);
     return ((NSURLSessionDataTask *(*)(id, SEL, NSURLRequest *))gOrigNsLocalDataTask)(self, _cmd, patched);
 }
 
 static NSURLSessionDataTask *fuxi_ns_local_data_task_comp(id self, SEL _cmd, NSURLRequest *req,
                                                           void (^completion)(NSData *, NSURLResponse *, NSError *)) {
     NSURLRequest *patched = fuxi_apply_wire_headers(req);
+    if (gRoles & kRoleStoreCatalog) patched = fuxi_rewrite_amp_request(patched);
     return ((NSURLSessionDataTask *(*)(id, SEL, NSURLRequest *, void (^)(NSData *, NSURLResponse *, NSError *)))gOrigNsLocalDataTaskComp)(self, _cmd, patched, completion);
 }
 
@@ -1590,15 +1596,14 @@ static NSDictionary *fuxi_fetch_anisetted_amd(void) {
     if (!d) return nil;
     NSString *otp = d[@"X-Apple-AMD"];
     NSString *mid = d[@"X-Apple-AMD-M"];
-    NSString *rinfo = d[@"X-Apple-AMD-RINFO"] ?: @"17106176";
     if (![otp isKindOfClass:NSString.class] || otp.length == 0 ||
         ![mid isKindOfClass:NSString.class] || mid.length == 0) {
         return nil;
     }
+    /* Stock iOS +[AMSAnisette _headersForRequest:account:type:] (type == 2) emits ONLY X-Apple-AMD and X-Apple-AMD-M. */
     return @{
         @"X-Apple-AMD": otp,
         @"X-Apple-AMD-M": mid,
-        @"X-Apple-AMD-RINFO": rinfo,
     };
 }
 
@@ -1606,11 +1611,10 @@ static id fuxi_ams_anisette_ihdrs(id self, SEL _cmd, id req, id account, long ty
     if (type == 2L) {
         NSDictionary *amd = fuxi_fetch_anisetted_amd();
         if (amd) {
-            fuxi_sapd_log([NSString stringWithFormat:@"AMD[%s] type=2 -> anisetted X-Apple-AMD(%lu) X-Apple-AMD-M(%lu) rinfo=%@",
+            fuxi_sapd_log([NSString stringWithFormat:@"AMD[%s] type=2 -> anisetted X-Apple-AMD(%lu) X-Apple-AMD-M(%lu)",
                            getprogname() ?: "?",
                            (unsigned long)[amd[@"X-Apple-AMD"] length],
-                           (unsigned long)[amd[@"X-Apple-AMD-M"] length],
-                           amd[@"X-Apple-AMD-RINFO"]]);
+                           (unsigned long)[amd[@"X-Apple-AMD-M"] length]]);
             return amd;
         }
         fuxi_sapd_log([NSString stringWithFormat:@"AMD[%s] type=2 -> anisetted NIL, fallback", getprogname() ?: "?"]);
@@ -1665,6 +1669,9 @@ static BOOL fuxi_is_interesting_url(NSString *url) {
 }
 
 static id fuxi_ams_sess_data_task(id self, SEL _cmd, NSURLRequest *req) {
+    if (gRoles & kRoleStoreCatalog) {
+        req = fuxi_rewrite_amp_request(req);
+    }
     @try {
         NSString *url = req.URL.absoluteString ?: @"";
         if (fuxi_is_interesting_url(url)) {
@@ -1855,6 +1862,8 @@ typedef id (*FuxiObjcAllocFn)(id, SEL) __attribute__((ns_returns_retained));
 
 __attribute__((ns_returns_retained))
 static id fuxi_mescal_fp_init(__attribute__((ns_consumed)) id self, SEL _cmd, NSInteger type, id logKey, NSError *__autoreleasing *err) {
+    (void)self;
+    (void)_cmd;
     (void)type;
     (void)logKey;
     /* Without hardware FairPlay (fairplayd.H2 disabled), only synthesize a stub signer if
@@ -2003,7 +2012,155 @@ static bool fuxi_is_appstore_proc(void) {
 
 static bool fuxi_is_media_client_proc(void) {
     const char *p = getprogname();
-    return p && (!strcmp(p, "AppStore") || !strcmp(p, "Music") || !strcmp(p, "Podcasts"));
+    return p && (!strcmp(p, "AppStore") || !strcmp(p, "Music") || !strcmp(p, "Podcasts") ||
+                 !strcmp(p, "MobileStore") || !strcmp(p, "itunescloudd"));
+}
+
+static bool fuxi_is_web_jwt_client_proc(void) {
+    const char *p = getprogname();
+    return p && (!strcmp(p, "Music") || !strcmp(p, "Podcasts") || !strcmp(p, "itunescloudd"));
+}
+
+static pthread_mutex_t gWebJwtMu = PTHREAD_MUTEX_INITIALIZER;
+static NSString *gWebMediaJwt = nil;
+static int64_t gWebJwtFailUntilMs = 0LL;
+
+static NSString *fuxi_fetch_web_media_jwt(void) {
+    pthread_mutex_lock(&gWebJwtMu);
+    if (gWebMediaJwt.length > 40u) {
+        NSString *tok = gWebMediaJwt;
+        pthread_mutex_unlock(&gWebJwtMu);
+        return tok;
+    }
+    int64_t nowMs = fuxi_monotonic_ms();
+    if (nowMs < gWebJwtFailUntilMs) {
+        pthread_mutex_unlock(&gWebJwtMu);
+        return nil;
+    }
+    pthread_mutex_unlock(&gWebJwtMu);
+
+    NSDictionary *d = fuxi_anisetted_get_json(@"/web-media-token");
+    NSString *tok = [d[@"token"] isKindOfClass:NSString.class] ? (NSString *)d[@"token"] : nil;
+    pthread_mutex_lock(&gWebJwtMu);
+    if (tok.length > 40u) {
+        gWebMediaJwt = [tok copy];
+        gWebJwtFailUntilMs = 0LL;
+        pthread_mutex_unlock(&gWebJwtMu);
+        os_log_error(gLog, "FuxiStore: web media JWT loaded (%lu chars)", (unsigned long)tok.length);
+        return tok;
+    }
+    gWebJwtFailUntilMs = fuxi_monotonic_ms() + 30000LL;
+    pthread_mutex_unlock(&gWebJwtMu);
+    return nil;
+}
+
+static id fuxi_make_media_token_from_string(NSString *tokStr) {
+    Class tokCls = objc_getClass("AMSMediaToken");
+    if (!tokCls || !tokStr.length) return nil;
+    NSDate *exp = [NSDate dateWithTimeIntervalSinceNow:36000.0];
+    typedef id (*FuxiMediaTokInitFn)(__attribute__((ns_consumed)) id, SEL, id, id, double, BOOL) __attribute__((ns_returns_retained));
+    id alloc = ((FuxiObjcAllocFn)objc_msgSend)((id)tokCls, sel_registerName("alloc"));
+    if (!alloc) return nil;
+    return ((FuxiMediaTokInitFn)objc_msgSend)(alloc, sel_registerName("initWithString:expirationDate:lifetime:valid:"),
+                                              tokStr, exp, 36000.0, YES);
+}
+
+static void fuxi_apply_store_req_flags(id req, NSURL *url);
+
+static NSURLRequest *fuxi_rewrite_amp_request(NSURLRequest *req) {
+    if (!req || fuxi_is_accountsd_proc()) return req;
+    NSURL *u = req.URL;
+    NSString *host = u.host.lowercaseString;
+    if (!host.length) return req;
+
+    /* 1. App Store catalog fallback: when sf-api-token-service cannot mint a Mescal/PAT token
+     * (no Authorization: Bearer JWT), route GET amp-api*.apps.apple.com requests through Apple's
+     * official unauthenticated edge proxy https://apps.apple.com/api/apps/<path> (verified HTTP 200
+     * for Today/Rooms/Apps; X-Apple-Store-Front MUST be stripped or apps.apple.com returns 404). */
+    if ([host isEqualToString:@"amp-api.apps.apple.com"] ||
+        [host isEqualToString:@"amp-api-edge.apps.apple.com"] ||
+        [host isEqualToString:@"amp-api-search-edge.apps.apple.com"]) {
+        NSString *method = req.HTTPMethod.uppercaseString;
+        if (!method.length || [method isEqualToString:@"GET"]) {
+            NSString *auth = [req valueForHTTPHeaderField:@"Authorization"];
+            BOOL hasRealBearer = (auth.length > 60u && [auth hasPrefix:@"Bearer eyJ"]);
+            if (!hasRealBearer) {
+                NSURLComponents *comps = [NSURLComponents componentsWithURL:u resolvingAgainstBaseURL:NO];
+                if (comps) {
+                    comps.host = @"apps.apple.com";
+                    NSString *ep = comps.percentEncodedPath ?: @"/";
+                    if (![ep hasPrefix:@"/api/apps/"]) {
+                        comps.percentEncodedPath = [ep hasPrefix:@"/"]
+                            ? [@"/api/apps" stringByAppendingString:ep]
+                            : [@"/api/apps/" stringByAppendingString:ep];
+                    }
+                    NSURL *newUrl = comps.URL;
+                    if (newUrl) {
+                        NSMutableURLRequest *mreq = [req mutableCopy];
+                        mreq.URL = newUrl;
+                        NSMutableDictionary *hdrs = mreq.allHTTPHeaderFields
+                            ? [mreq.allHTTPHeaderFields mutableCopy] : [NSMutableDictionary dictionary];
+                        for (NSString *k in [hdrs.allKeys copy]) {
+                            NSString *lk = k.lowercaseString;
+                            if ([lk isEqualToString:@"x-apple-store-front"] ||
+                                [lk isEqualToString:@"authorization"] ||
+                                [lk isEqualToString:@"x-apple-amd"] ||
+                                [lk isEqualToString:@"x-apple-amd-m"] ||
+                                [lk isEqualToString:@"x-apple-amd-rinfo"]) {
+                                [hdrs removeObjectForKey:k];
+                            }
+                        }
+                        hdrs[@"Origin"] = @"https://apps.apple.com";
+                        hdrs[@"Referer"] = @"https://apps.apple.com/";
+                        mreq.allHTTPHeaderFields = hdrs;
+                        fuxi_apply_store_req_flags(mreq, newUrl);
+                        static uint32_t sAppsRewriteLog = 0u;
+                        if (__atomic_fetch_add(&sAppsRewriteLog, 1u, __ATOMIC_RELAXED) < 16u) {
+                            os_log_error(gLog, "FuxiStore: apps-proxy[%s] %{public}@ -> %{public}@",
+                                         getprogname() ?: "?", u.path ?: @"/", newUrl.path ?: @"/");
+                        }
+                        return mreq;
+                    }
+                }
+            }
+        }
+        return req;
+    }
+
+    /* 2. Music & Podcasts catalog fallback: Apple's official web AMPWebPlay JWT returns HTTP 200
+     * on amp-api.music.apple.com and amp-api.podcasts.apple.com when paired with Origin: https://music.apple.com. */
+    if ([host containsString:@"amp-api"] &&
+        ([host hasSuffix:@".music.apple.com"] || [host hasSuffix:@".podcasts.apple.com"])) {
+        NSString *auth = [req valueForHTTPHeaderField:@"Authorization"];
+        NSString *webJwt = nil;
+        pthread_mutex_lock(&gWebJwtMu);
+        webJwt = gWebMediaJwt;
+        pthread_mutex_unlock(&gWebJwtMu);
+        BOOL needsJwt = !(auth.length > 60u && [auth hasPrefix:@"Bearer eyJ"]);
+        BOOL usingWebJwt = (webJwt.length > 40u && auth && [auth containsString:webJwt]);
+        if (needsJwt && !pthread_main_np()) {
+            webJwt = fuxi_fetch_web_media_jwt();
+            usingWebJwt = (webJwt.length > 40u);
+        }
+        if (usingWebJwt && webJwt.length > 40u) {
+            NSMutableURLRequest *mreq = [req mutableCopy];
+            if (needsJwt) {
+                [mreq setValue:[@"Bearer " stringByAppendingString:webJwt] forHTTPHeaderField:@"Authorization"];
+            }
+            if (![mreq valueForHTTPHeaderField:@"Origin"].length) {
+                [mreq setValue:@"https://music.apple.com" forHTTPHeaderField:@"Origin"];
+            }
+            fuxi_apply_store_req_flags(mreq, mreq.URL);
+            static uint32_t sMediaJwtLog = 0u;
+            if (__atomic_fetch_add(&sMediaJwtLog, 1u, __ATOMIC_RELAXED) < 12u) {
+                os_log_error(gLog, "FuxiStore: media-jwt[%s] %{public}@%{public}@",
+                             getprogname() ?: "?", host, u.path ?: @"/");
+            }
+            return mreq;
+        }
+    }
+
+    return req;
 }
 
 static bool fuxi_is_accountsd_proc(void) {
@@ -2194,7 +2351,8 @@ static void fuxi_apply_store_req_flags(id req, NSURL *url) {
         ((void (*)(id, SEL, BOOL))objc_msgSend)(req, ssoSel, YES);
     }
     NSString *host = url.host;
-    if (host && ([host containsString:@"amp-api"] || [host containsString:@"mzstatic.com"])) {
+    if (host && ([host containsString:@"amp-api"] || [host containsString:@"mzstatic.com"] ||
+                 [host isEqualToString:@"apps.apple.com"])) {
         SEL h3Sel = sel_registerName("setAssumesHTTP3Capable:");
         if ([req respondsToSelector:h3Sel]) {
             ((void (*)(id, SEL, BOOL))objc_msgSend)(req, h3Sel, NO);
@@ -2220,6 +2378,9 @@ static void fuxi_store_mreq_set_url(id self, SEL _cmd, NSURL *url) {
 }
 
 static void fuxi_store_sess_create(id self, SEL _cmd, id req, unsigned long long sp, id activity, id h1, id h2) {
+    if ([req isKindOfClass:NSURLRequest.class]) {
+        req = fuxi_rewrite_amp_request((NSURLRequest *)req);
+    }
     NSURL *u = [req respondsToSelector:@selector(URL)] ? ((NSURL *(*)(id, SEL))objc_msgSend)(req, @selector(URL)) : nil;
     NSString *us = u.absoluteString;
     bool wantApiTok = (us && [us containsString:@"apiToken"]);
@@ -2260,17 +2421,15 @@ static id fuxi_store_fetch_media_token(id self, SEL _cmd) {
             ((void (*)(id, SEL, id))objc_msgSend)(ours, sel_registerName("finishWithResult:"), result);
         } else {
             dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
-                int64_t endMs = fuxi_monotonic_ms() + 12000LL;
-                pthread_mutex_lock(&gApiTokenMu);
-                while (gApiToken[0] == '\0') {
-                    int64_t remMs = endMs - fuxi_monotonic_ms();
-                    if (remMs <= 0LL) break;
-                    struct timespec rel = { (time_t)(remMs / 1000LL), (long)((remMs % 1000LL) * 1000000LL) };
-                    if (pthread_cond_timedwait_relative_np(&gApiTokenCv, &gApiTokenMu, &rel) != 0) break;
+                if ([ours respondsToSelector:finSel] && ((BOOL (*)(id, SEL))objc_msgSend)(ours, finSel)) return;
+                id made = fuxi_make_media_token();
+                if (!made && fuxi_is_web_jwt_client_proc()) {
+                    NSString *webJwt = fuxi_fetch_web_media_jwt();
+                    if (webJwt.length > 40u) {
+                        made = fuxi_make_media_token_from_string(webJwt);
+                    }
                 }
-                pthread_mutex_unlock(&gApiTokenMu);
                 if (!([ours respondsToSelector:finSel] && ((BOOL (*)(id, SEL))objc_msgSend)(ours, finSel))) {
-                    id made = fuxi_make_media_token();
                     if (made) {
                         ((void (*)(id, SEL, id))objc_msgSend)(ours, sel_registerName("finishWithResult:"), made);
                     } else if ([ours respondsToSelector:sel_registerName("finishWithError:")]) {
@@ -2336,7 +2495,7 @@ static id fuxi_store_result_data(id self, SEL _cmd) {
     NSURL *u = [resp respondsToSelector:@selector(URL)] ? ((NSURL *(*)(id, SEL))objc_msgSend)(resp, @selector(URL)) : nil;
     NSString *us = u.absoluteString;
     NSData *patched = nil;
-    if (us && [us containsString:@"amp-api"] &&
+    if (us && ([us containsString:@"amp-api"] || [us containsString:@"/api/apps/"]) &&
         data.length >= 16u && data.length <= 4u * 1024u * 1024u &&
         memmem(data.bytes, data.length, "Placeholder.mill", 16u) != NULL) {
         NSError *err = nil;

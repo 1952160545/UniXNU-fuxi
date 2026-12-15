@@ -792,6 +792,9 @@ struct AnisetteState {
     uint32_t next_prov_sid = 1u;
     fuxi_ani_backoff_t gsa_backoff = {0u, 0LL};
     fuxi_ani_backoff_t store_backoff = {0u, 0LL};
+    fuxi_ani_backoff_t web_jwt_backoff = {0u, 0LL};
+    std::string web_media_jwt;
+    int64_t web_media_jwt_exp = 0LL;
     uint64_t gsa_hits = 0ULL;
     uint64_t store_hits = 0ULL;
     uint64_t kbsync_hits = 0ULL;
@@ -799,6 +802,7 @@ struct AnisetteState {
     std::string meta_path(void) const { return state_dir + "/state.json"; }
     std::string prof_path(void) const { return state_dir + "/profile.bin"; }
     std::string store_prof_path(void) const { return state_dir + "/store_profile.bin"; }
+    std::string web_jwt_path(void) const { return state_dir + "/web_media_jwt.txt"; }
     std::string md_prof_path(uint64_t dsid) const {
         char buf[64];
         snprintf(buf, sizeof(buf), "/md_%llu.bin", (unsigned long long)dsid);
@@ -1523,6 +1527,151 @@ struct AnisetteState {
         os_log_error(g_log, "fuxi-anisetted: erased Store AMD profile");
     }
 
+    static int64_t parse_jwt_exp(const std::string &jwt) {
+        size_t d1 = jwt.find('.');
+        if (d1 == std::string::npos) return 0LL;
+        size_t d2 = jwt.find('.', d1 + 1u);
+        if (d2 == std::string::npos || d2 <= d1 + 4u) return 0LL;
+        std::string b64 = jwt.substr(d1 + 1u, d2 - d1 - 1u);
+        for (char &c : b64) {
+            if (c == '-') c = '+';
+            else if (c == '_') c = '/';
+        }
+        while ((b64.size() & 3u) != 0u) b64.push_back('=');
+        NSData *raw = [[NSData alloc] initWithBase64EncodedString:safe_nsstr(b64.c_str(), @"") options:0];
+        if (!raw.length) return 0LL;
+        id obj = [NSJSONSerialization JSONObjectWithData:raw options:0 error:nil];
+        if (![obj isKindOfClass:[NSDictionary class]]) return 0LL;
+        id expVal = ((NSDictionary *)obj)[@"exp"];
+        if (![expVal isKindOfClass:[NSNumber class]]) return 0LL;
+        return [(NSNumber *)expVal longLongValue];
+    }
+
+    static bool is_jwt_char(unsigned char c) {
+        return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+               (c >= '0' && c <= '9') || c == '-' || c == '_';
+    }
+
+    static std::string extract_web_media_jwt(const uint8_t *buf, size_t len) {
+        if (!buf || len < 64u) return "";
+        const char *s = (const char *)buf;
+        std::string fallback;
+        for (size_t i = 0u; i + 40u < len; ++i) {
+            if (s[i] != 'e' || s[i + 1u] != 'y' || s[i + 2u] != 'J') continue;
+            size_t j = i;
+            int dots = 0;
+            while (j < len && (j - i) < 1024u) {
+                unsigned char c = (unsigned char)s[j];
+                if (c == '.') { dots++; j++; continue; }
+                if (!is_jwt_char(c)) break;
+                j++;
+            }
+            size_t tlen = j - i;
+            if (dots == 2 && tlen >= 120u && tlen <= 768u) {
+                std::string cand(s + i, tlen);
+                int64_t exp = parse_jwt_exp(cand);
+                if (exp > (int64_t)time(NULL) + 3600LL) {
+                    size_t d1 = cand.find('.');
+                    size_t d2 = cand.find('.', d1 + 1u);
+                    std::string b64 = cand.substr(d1 + 1u, d2 - d1 - 1u);
+                    for (char &c : b64) { if (c == '-') c = '+'; else if (c == '_') c = '/'; }
+                    while ((b64.size() & 3u) != 0u) b64.push_back('=');
+                    NSData *raw = [[NSData alloc] initWithBase64EncodedString:safe_nsstr(b64.c_str(), @"") options:0];
+                    NSString *payload = raw.length ? [[NSString alloc] initWithData:raw encoding:NSUTF8StringEncoding] : nil;
+                    if (payload && [payload containsString:@"AMPWebPlay"]) {
+                        return cand;
+                    }
+                    if (fallback.empty() && payload && [payload containsString:@"apple.com"]) {
+                        fallback = cand;
+                    }
+                }
+            }
+            i = (j > i) ? (j - 1u) : i;
+        }
+        return fallback;
+    }
+
+    std::string build_web_media_token_json(void) {
+        int64_t now = (int64_t)time(NULL);
+        pthread_mutex_lock(&mu);
+        if (web_media_jwt.empty()) {
+            std::vector<uint8_t> cached;
+            if (read_file_all(web_jwt_path(), cached, 2048u) && cached.size() >= 100u) {
+                std::string s((const char *)cached.data(), cached.size());
+                while (!s.empty() && (s.back() == '\n' || s.back() == '\r' || s.back() == ' ')) s.pop_back();
+                int64_t exp = parse_jwt_exp(s);
+                if (exp > now + 3600LL) {
+                    web_media_jwt = s;
+                    web_media_jwt_exp = exp;
+                }
+            }
+        }
+        if (!web_media_jwt.empty() && web_media_jwt_exp > now + 3600LL) {
+            std::string tok = web_media_jwt;
+            int64_t exp = web_media_jwt_exp;
+            pthread_mutex_unlock(&mu);
+            return "{\"token\":\"" + json_escape(tok) + "\",\"origin\":\"https://music.apple.com\",\"exp\":" +
+                   std::to_string((long long)exp) + "}";
+        }
+        int64_t now_ms = fuxi_monotonic_ms();
+        if (fuxi_ani_backoff_is_open(&web_jwt_backoff, now_ms)) {
+            pthread_mutex_unlock(&mu);
+            return "";
+        }
+        pthread_mutex_unlock(&mu);
+
+        NSDictionary<NSString *, NSString *> *hdrs = @{
+            @"User-Agent": @"Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15",
+            @"Accept": @"*/*",
+        };
+        long st = 0;
+        NSData *html = https_apple_nsurlsession(@"GET", [NSURL URLWithString:@"https://music.apple.com/cn/new"], hdrs, nil, &st);
+        std::string found;
+        if (st == 200 && html.length > 0) {
+            found = extract_web_media_jwt((const uint8_t *)html.bytes, html.length);
+            if (found.empty()) {
+                const char *hb = (const char *)html.bytes;
+                size_t hl = html.length;
+                const char *needle = "/assets/index~";
+                size_t nlen = strlen(needle);
+                const char *hit = (const char *)memmem(hb, hl, needle, nlen);
+                if (hit) {
+                    const char *end = hit;
+                    while ((size_t)(end - hb) < hl && (size_t)(end - hit) < 128u &&
+                           *end != '"' && *end != '\'' && *end != ' ' && *end != '>') {
+                        end++;
+                    }
+                    std::string jsRel(hit, (size_t)(end - hit));
+                    if (jsRel.size() > 16u && jsRel.rfind(".js") == jsRel.size() - 3u) {
+                        NSString *jsUrlStr = [@"https://music.apple.com" stringByAppendingString:safe_nsstr(jsRel.c_str(), @"")];
+                        long jst = 0;
+                        NSData *jsData = https_apple_nsurlsession(@"GET", [NSURL URLWithString:jsUrlStr], hdrs, nil, &jst);
+                        if (jst == 200 && jsData.length > 0) {
+                            found = extract_web_media_jwt((const uint8_t *)jsData.bytes, jsData.length);
+                        }
+                    }
+                }
+            }
+        }
+        pthread_mutex_lock(&mu);
+        if (!found.empty()) {
+            int64_t exp = parse_jwt_exp(found);
+            web_media_jwt = found;
+            web_media_jwt_exp = exp;
+            fuxi_ani_backoff_on_success(&web_jwt_backoff);
+            ensure_dir_tree(state_dir);
+            (void)atomic_write_file(web_jwt_path(), found.data(), found.size(), 0600);
+            pthread_mutex_unlock(&mu);
+            os_log_error(g_log, "fuxi-anisetted: cached web media JWT (%zu chars, exp=%lld)", found.size(), (long long)exp);
+            return "{\"token\":\"" + json_escape(found) + "\",\"origin\":\"https://music.apple.com\",\"exp\":" +
+                   std::to_string((long long)exp) + "}";
+        }
+        (void)fuxi_ani_backoff_on_failure(&web_jwt_backoff, fuxi_monotonic_ms(), 5000LL, 60000LL);
+        pthread_mutex_unlock(&mu);
+        os_log_error(g_log, "fuxi-anisetted: web media JWT fetch failed (http=%ld)", st);
+        return "";
+    }
+
     std::string build_health_json(void) {
         pthread_mutex_lock(&mu);
         bool prov = (profile != nullptr);
@@ -1885,6 +2034,16 @@ handle_client(int cfd)
 
         if (strcmp(path, "/health") == 0) {
             send_http_json(cfd, 200, "OK", g_state.build_health_json());
+            close(cfd);
+            return;
+        }
+        if (fuxi_ani_path_is_endpoint(path, "/web-media-token")) {
+            std::string body = g_state.build_web_media_token_json();
+            if (!body.empty()) {
+                send_http_json(cfd, 200, "OK", body);
+            } else {
+                send_http_json(cfd, 503, "Service Unavailable", "{\"error\":\"web_media_token_unavailable\"}");
+            }
             close(cfd);
             return;
         }

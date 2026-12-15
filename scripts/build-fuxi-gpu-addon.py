@@ -20,7 +20,7 @@ def adapt_fuxi_plugin(source):
     dlfcn_inc = '#include <dlfcn.h>'
     if source.count(dlfcn_inc) != 1:
         raise SystemExit('Cannot locate <dlfcn.h> include in NativeAdrenoMetalPlugin.mm')
-    source = source.replace(dlfcn_inc, dlfcn_inc + '\n#include <mach-o/loader.h>', 1)
+    source = source.replace(dlfcn_inc, dlfcn_inc + '\n#include <execinfo.h>\n#include <mach-o/loader.h>\n#include <os/log.h>', 1)
 
     # Dynamic V57AP (iOS 27) fb-bgra=1 helper: locate IOMFBDisplay::framebuffer_pixel_format's
     # CADeviceIsVirtualized branch inside QuartzCore's __TEXT,__text without hardcoding J820AP
@@ -955,15 +955,69 @@ static void fuxiHookDisplayCornerRadius(void) {
 static void fuxiMigrateAutoLockPrefs(void) {
     CFStringRef domain = CFSTR("com.apple.springboard");
     CFPropertyListRef done = CFPreferencesCopyAppValue(CFSTR("FuxiAutoLockMigrated"), domain);
-    if (done) {
+    if (!done) {
+        CFPreferencesSetAppValue(CFSTR("SBDisableAutoDim"), NULL, domain);
+        CFPreferencesSetAppValue(CFSTR("SBDontDimOrLockOnAC"), NULL, domain);
+        CFPreferencesSetAppValue(CFSTR("SBDisableIdleSleep"), NULL, domain);
+        CFPreferencesSetAppValue(CFSTR("FuxiAutoLockMigrated"), kCFBooleanTrue, domain);
+        CFPreferencesAppSynchronize(domain);
+    } else {
         CFRelease(done);
-        return;
     }
-    CFPreferencesSetAppValue(CFSTR("SBDisableAutoDim"), NULL, domain);
-    CFPreferencesSetAppValue(CFSTR("SBDontDimOrLockOnAC"), NULL, domain);
-    CFPreferencesSetAppValue(CFSTR("SBDisableIdleSleep"), NULL, domain);
-    CFPreferencesSetAppValue(CFSTR("FuxiAutoLockMigrated"), kCFBooleanTrue, domain);
-    CFPreferencesAppSynchronize(domain);
+    CFPropertyListRef vDim = CFPreferencesCopyAppValue(CFSTR("SBDisableAutoDim"), domain);
+    CFPropertyListRef vAc = CFPreferencesCopyAppValue(CFSTR("SBDontDimOrLockOnAC"), domain);
+    CFPropertyListRef vSlp = CFPreferencesCopyAppValue(CFSTR("SBDisableIdleSleep"), domain);
+    os_log_t log = os_log_create("org.unixnu.fuxi.autolock", "sb");
+    os_log_error(log, "FuxiAutoLock: SB prefs dim=%{public}@ ac=%{public}@ sleep=%{public}@",
+                 (__bridge id)vDim ?: @"(nil)", (__bridge id)vAc ?: @"(nil)", (__bridge id)vSlp ?: @"(nil)");
+    if (vDim) CFRelease(vDim);
+    if (vAc) CFRelease(vAc);
+    if (vSlp) CFRelease(vSlp);
+}
+static void fuxiHookIdleTimerDiag(void) {
+    static BOOL hooked = NO;
+    if (hooked) return;
+    Class cls = objc_getClass("AWAttentionAwarenessClient");
+    if (!cls) return;
+    SEL sel = sel_registerName("setConfiguration:shouldReset:error:");
+    Method m = class_getInstanceMethod(cls, sel);
+    if (!m || method_getNumberOfArguments(m) != 5) return;
+    hooked = YES;
+    static os_log_t sIdleLog = NULL;
+    if (!sIdleLog) sIdleLog = os_log_create("org.unixnu.fuxi.autolock", "sb");
+    __block BOOL (*orig)(id, SEL, id, BOOL, NSError **) = (BOOL (*)(id, SEL, id, BOOL, NSError **))method_getImplementation(m);
+    method_setImplementation(m, imp_implementationWithBlock(^BOOL(id self, id cfg, BOOL shouldReset, NSError **err) {
+        static uint32_t sLogged = 0;
+        if (cfg && [cfg respondsToSelector:@selector(identifier)]) {
+            id ident = ((id (*)(id, SEL))objc_msgSend)(cfg, @selector(identifier));
+            if ([ident isKindOfClass:[NSString class]] &&
+                [(NSString *)ident containsString:@"GlobalBacklightIdleTimer"]) {
+                uint32_t idx = __atomic_fetch_add(&sLogged, 1u, __ATOMIC_RELAXED);
+                if (idx < 8u) {
+                    SEL toSel = sel_registerName("attentionLostTimeouts");
+                    SEL mkSel = sel_registerName("eventMask");
+                    id timeouts = [cfg respondsToSelector:toSel]
+                        ? ((id (*)(id, SEL))objc_msgSend)(cfg, toSel) : nil;
+                    unsigned long long mask = [cfg respondsToSelector:mkSel]
+                        ? ((unsigned long long (*)(id, SEL))objc_msgSend)(cfg, mkSel) : 0ull;
+                    void *bt[8] = {};
+                    int nbt = backtrace(bt, 8);
+                    NSMutableString *frames = [NSMutableString string];
+                    for (int i = 1; i < nbt && i < 6; ++i) {
+                        Dl_info dli = {};
+                        if (dladdr(bt[i], &dli) && dli.dli_sname) {
+                            [frames appendFormat:@"%s%s", i > 1 ? " <- " : "", dli.dli_sname];
+                        } else {
+                            [frames appendFormat:@"%s%p", i > 1 ? " <- " : "", bt[i]];
+                        }
+                    }
+                    os_log_error(sIdleLog, "FuxiAutoLock: #%u reset=%d mask=0x%llx timeouts=%{public}@ bt=%{public}@",
+                                 idx, shouldReset ? 1 : 0, mask, [timeouts description] ?: @"(nil)", frames);
+                }
+            }
+        }
+        return orig(self, sel, cfg, shouldReset, err);
+    }));
 }
 __attribute__((constructor)) static void fuxiStatusBarLayout(void) {
     fuxiHookMetalLayer();
@@ -971,6 +1025,9 @@ __attribute__((constructor)) static void fuxiStatusBarLayout(void) {
     fuxiHookDisplayCornerRadius();
     if (!strcmp(getprogname(), "SpringBoard")) {
         fuxiMigrateAutoLockPrefs();
+        fuxiHookIdleTimerDiag();
+        for (int i = 1; i <= 10; ++i)
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)i * 500 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{ fuxiHookIdleTimerDiag(); });
     }
     if (!strcmp(getprogname(), "backboardd")) {
         fuxiHookAod();
