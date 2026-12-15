@@ -59,6 +59,7 @@ def main():
         '-framework', 'CoreFoundation',
         '-framework', 'CoreMedia',
         '-framework', 'CoreVideo',
+        '-framework', 'IOSurface',
         str(src),
         '-o', str(dylib),
     ], check=True)
