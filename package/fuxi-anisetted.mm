@@ -1582,6 +1582,22 @@ send_http_json(int cfd, int status, const char *reason, const std::string &body)
 }
 
 static void
+send_http_html(int cfd, int status, const char *reason, const char *html)
+{
+    size_t len = html ? strlen(html) : 0u;
+    char hdr[256];
+    int n = snprintf(hdr, sizeof(hdr),
+                     "HTTP/1.1 %d %s\r\n"
+                     "Content-Type: text/html; charset=utf-8\r\n"
+                     "Content-Length: %zu\r\n"
+                     "Cache-Control: no-store\r\n"
+                     "Connection: close\r\n\r\n",
+                     status, reason, len);
+    if (n > 0) send_all(cfd, hdr, (size_t)n);
+    if (len > 0u) send_all(cfd, html, len);
+}
+
+static void
 send_http_binary(int cfd, int status, const char *reason, const uint8_t *data, size_t len)
 {
     char hdr[256];
@@ -2129,6 +2145,39 @@ handle_client(int cfd)
             return;
         }
 
+        if (fuxi_ani_path_is_endpoint(path, "/v1/fairplay/setup")) {
+            static const char kSetupHtml[] =
+                "<!doctype html><html><head><meta charset=utf-8>"
+                "<meta name=viewport content='width=device-width,initial-scale=1'>"
+                "<title>Fuxi FairPlay Setup</title>"
+                "<style>body{font:16px -apple-system,sans-serif;max-width:520px;margin:24px auto;padding:0 16px}"
+                "input,button{font-size:16px;padding:10px;width:100%;box-sizing:border-box;margin:8px 0}"
+                "button{background:#007aff;color:#fff;border:0;border-radius:10px;font-weight:600}"
+                "button.sec{background:#34c759}pre{background:#f2f2f7;padding:12px;border-radius:8px;overflow:auto}</style>"
+                "</head><body><h2>FairPlay Credential Setup</h2>"
+                "<pre id=st>Loading...</pre>"
+                "<label>32-char Hex (or binary credential.bin):</label>"
+                "<input id=hx placeholder='32 hex chars' autocapitalize=off autocorrect=off spellcheck=false>"
+                "<input id=sel placeholder='Optional selector (uid_kid, leave blank for default)' autocapitalize=off>"
+                "<button onclick=impHex()>Import Hex Credential</button>"
+                "<input id=fl type=file>"
+                "<button onclick=impFile()>Import credential.bin File</button>"
+                "<button class=sec onclick=scanApps()>Scan &amp; Decrypt Installed Apps</button>"
+                "<pre id=out></pre><script>"
+                "async function refresh(){const r=await fetch('/v1/fairplay/status');st.textContent=await r.text();}"
+                "function url(){const s=sel.value.trim();return s?'/v1/fairplay/import?selector='+encodeURIComponent(s):'/v1/fairplay/import';}"
+                "async function impHex(){const v=hx.value.trim();out.textContent='Importing...';"
+                "const r=await fetch(url(),{method:'POST',body:v});out.textContent=r.status+' '+await r.text();refresh();}"
+                "async function impFile(){if(!fl.files[0])return;out.textContent='Importing...';"
+                "const b=await fl.files[0].arrayBuffer();const r=await fetch(url(),{method:'POST',body:b});"
+                "out.textContent=r.status+' '+await r.text();refresh();}"
+                "async function scanApps(){out.textContent='Scanning & decrypting...';"
+                "const r=await fetch('/v1/fairplay/scan',{method:'POST'});out.textContent=r.status+' '+await r.text();refresh();}"
+                "refresh();</script></body></html>";
+            send_http_html(cfd, 200, "OK", kSetupHtml);
+            close(cfd);
+            return;
+        }
         if (fuxi_ani_path_is_endpoint(path, "/v1/fairplay/status")) {
             size_t creds = fuxi_fpdec_count_creds(RW_FPDEC_DEFAULT_CRED_DIR);
             bool armed = (creds > 0u);
@@ -2199,6 +2248,8 @@ handle_client(int cfd)
         }
         if (fuxi_ani_path_is_endpoint(path, "/v1/fairplay/scan")) {
             static pthread_mutex_t s_scan_mu = PTHREAD_MUTEX_INITIALIZER;
+            struct timeval ltv = {120, 0};
+            (void)setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &ltv, sizeof(ltv));
             rw_fpdec_stats_t st;
             memset(&st, 0, sizeof(st));
             pthread_mutex_lock(&s_scan_mu);

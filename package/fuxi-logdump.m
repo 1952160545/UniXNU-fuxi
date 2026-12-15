@@ -43,7 +43,7 @@ static const char *const kDefaultProcesses[] = {
     "Journal", "Podcasts", "MobileStore", "Freeform", "Translate",
     "Setup", "budd", "mobileactivationd", "purplebuddy",
     "akd", "Preferences", "accountsd", "appleaccountd",
-    "amsaccountsd", "adid", "absd", "fuxi-anisetted", "fairplayd.H2",
+    "amsaccountsd", "adid", "absd", "fuxi-anisetted", "fuxi-sapd", "installd", "fairplayd.H2",
 };
 static char gProcesses[64][48];
 static unsigned gProcessCount;
@@ -143,8 +143,8 @@ static bool urgent(const char *text)
         "fuxi-camera-hal", "ISPCapture", "ISP.mediacapture", "BWFigCapture", "FigCapture",
         "[fuxi-metal-refuse]", "native-metal:", "protection",
         "Activation", "activation", "Buddy", "buddy", "Setup", "Passcode", "passcode", "Biometric", "Pearl", "Keybag",
-        "FuxiAppleID", "FuxiStore", "FuxiAutoLock", "AARequest", "AAResponse", "AAAbsintheSigner", "AKURLSessHdrs", "AKSessionHeaders",
-        "AKAnisette", "AIASSession", "WireReq", "fuxi-anisetted", "anisette", "AuthKit", "AppleAccount", "GrandSlam",
+        "FuxiAppleID", "FuxiStore", "FuxiMescal", "FuxiInstalld", "FuxiAutoLock", "AARequest", "AAResponse", "AAAbsintheSigner", "AKURLSessHdrs", "AKSessionHeaders",
+        "AKAnisette", "AIASSession", "WireReq", "fuxi-anisetted", "fuxi-sapd", "anisette", "AuthKit", "AppleAccount", "GrandSlam",
         "AKAuthentication", "authkit", "fairplay",
         "PencilKit", "InstalledApps", "SettingsHost", "AppSystemSettings",
         "AMSBag", "AMSError", "Journaling", "Moments", "Freeform", "Podcasts", "MobileStore", "Translate",
