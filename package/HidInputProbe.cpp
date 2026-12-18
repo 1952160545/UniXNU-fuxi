@@ -27,6 +27,7 @@ extern "C" void fuxi_backlight_probe(void);
 extern "C" void sheng_wifi_probe(void);   // WifiProbe.cpp, boot-arg wifi=N (own thread)
 extern "C" void sheng_bluetooth_probe(void); // BluetoothProbe.cpp, boot-arg bluetooth=1 (own thread)
 extern "C" void sheng_adsp_probe(void);   // AdspProbe.cpp, boot-arg adsp=1 (survey) / adsp=2 (DSP + GLINK)
+extern "C" void fuxi_modem_probe(void);   // ModemProbe.cpp, boot-arg fuximodem=0 (off) / 1 (survey) / 2 (MPSS core) / 3 (+ GLINK/QRTR/RMTFS)
 extern "C" void sheng_battery_probe(void); // BatteryProbe.cpp, boot-arg battery=1 or adsp=2
 extern "C" void sheng_audio_probe(void);  // AudioProbe.cpp, default audio=1 (silent serve; audio=0 disables)
 extern "C" void fuxi_camera_probe(void);  // FuxiCameraProbe.cpp, default camera=1 (AppleCamera IOService; camera=0 disables)
@@ -196,6 +197,7 @@ void native_hid_input_probe(void) {
     sheng_wifi_probe();
     sheng_bluetooth_probe(); // WCN7850 GENI UART14 + QcaBluetooth + UART.SK (boot-arg bluetooth=1), see BluetoothProbe.cpp
     sheng_adsp_probe();      // SM8550 ADSP survey (default adsp=1) or DSP+GLINK (adsp=2), see AdspProbe.cpp
+    fuxi_modem_probe();      // SM8550 MPSS board layer (default off; fuximodem=1 survey / 2 core / 3 + GLINK/QRTR/RMTFS), see ModemProbe.cpp
     sheng_battery_probe();   // IOPMPowerSource over PMIC GLINK (adsp=2 or battery=1), see BatteryProbe.cpp
     sheng_audio_probe();     // Dual CS35L41 + AudioReach + ShengAudio service (default audio=1; audio=0 disables), see AudioProbe.cpp
     fuxi_camera_probe();     // Native AppleCamera IOService for ISP.mediacapture HAL (default camera=1; camera=0 disables)

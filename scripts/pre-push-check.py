@@ -470,6 +470,9 @@ def check_host_tests():
             ([clangxx, '-std=c++17', '-O2', '-Wall', '-Wextra', '-Werror', '-fsanitize=address,undefined',
               '-I', str(DEVICE / 'package'), str(DEVICE / 'package/tests/wifi_protocol_host.cpp'), '-o', str(out / 't_wp')],
              out / 't_wp'),
+            ([clangxx, '-std=c++17', '-O2', '-Wall', '-Wextra', '-Werror', '-fsanitize=address,undefined',
+              '-I', str(DEVICE / 'package'), str(DEVICE / 'package/tests/modem_protocol_host.cpp'), '-o', str(out / 't_mp')],
+             out / 't_mp'),
         ]
         for cc, exe in tests:
             run_cmd(cc)

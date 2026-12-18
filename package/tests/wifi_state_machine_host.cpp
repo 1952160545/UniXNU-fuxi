@@ -69,7 +69,8 @@ static void test_on_air_scan_and_power_generation_isolation() {
   CHECK(wifi_sm_scan_begin(&s, false, false, false, false, false, chans, 2, 5000, &a, &goOnAir, &merged) == 0);
   CHECK(goOnAir && !merged);
   CHECK(s.scan == WIFI_SCAN_ON_AIR);
-  wifi_sm_scan_on_air_result(&s, 0, merged, chans, 2, 5000);
+  wifi_sm_scan_on_air_result(&s, 0, merged, chans, 2, 5000, &a);
+  CHECK(a.bits == WIFI_ACT_NONE);
 
   // Type 3 cached scan during on-air scan does not disturb on-air scan.
   s.scan_cursor = 7;
@@ -115,11 +116,19 @@ static void test_on_air_scan_and_power_generation_isolation() {
   // Fresh on-air scan completes cleanly, and failure rolls back cleanly.
   CHECK(wifi_sm_scan_begin(&s, false, false, false, false, false, chans, 2, 6200, &a, &goOnAir, &merged) == 0);
   CHECK(goOnAir && !merged);
-  wifi_sm_scan_on_air_result(&s, -1, merged, chans, 2, 6200);
+  const uint32_t scanGenBeforeFail = s.scan_gen;
+  wifi_sm_scan_on_air_result(&s, -1, merged, chans, 2, 6200, &a);
+  CHECK(s.scan == WIFI_SCAN_IDLE);
+  CHECK(s.scan_gen == scanGenBeforeFail + 1u);
+  CHECK(a.bits == WIFI_ACT_POST_SCAN_DONE);
+  // Replaying the same failure after rollback posts nothing more.
+  wifi_sm_scan_on_air_result(&s, -1, merged, chans, 2, 6250, &a);
+  CHECK(a.bits == WIFI_ACT_NONE);
   CHECK(s.scan == WIFI_SCAN_IDLE);
 
   CHECK(wifi_sm_scan_begin(&s, false, false, false, false, false, chans, 2, 6300, &a, &goOnAir, &merged) == 0);
-  wifi_sm_scan_on_air_result(&s, 0, merged, chans, 2, 6300);
+  wifi_sm_scan_on_air_result(&s, 0, merged, chans, 2, 6300, &a);
+  CHECK(a.bits == WIFI_ACT_NONE);
   wifi_sm_on_hw_scan_done(&s, 7000, &a);
   CHECK(a.bits == WIFI_ACT_POST_SCAN_DONE);
   CHECK(s.scan == WIFI_SCAN_IDLE);
@@ -190,7 +199,7 @@ static void test_join_connected_disconnect_and_stale_callbacks() {
   // Scan after 15s settle window goes on air.
   CHECK(wifi_sm_scan_begin(&s, false, false, false, true, true, &ch, 1, 30000, &a, &goOnAir, &merged) == 0);
   CHECK(goOnAir);
-  wifi_sm_scan_on_air_result(&s, 0, merged, &ch, 1, 30000);
+  wifi_sm_scan_on_air_result(&s, 0, merged, &ch, 1, 30000, &a);
   wifi_sm_on_hw_scan_done(&s, 30500, &a);
   CHECK(a.bits == WIFI_ACT_POST_SCAN_DONE);
 
@@ -333,7 +342,7 @@ static void test_watchdogs_and_effective_state() {
   const uint32_t ch = 5180;
   CHECK(wifi_sm_scan_begin(&s, false, false, false, false, false, &ch, 1, 10000, &a, &goOnAir, &merged) == 0);
   CHECK(goOnAir && !merged);
-  wifi_sm_scan_on_air_result(&s, 0, merged, &ch, 1, 10000);
+  wifi_sm_scan_on_air_result(&s, 0, merged, &ch, 1, 10000, &a);
   CHECK(wifi_sm_effective_apple_state(&s, 0) == 1);
   CHECK(!wifi_sm_on_scan_watchdog(&s, 31999, 22000, &a));
   // Merging a second on-air scan keeps scan_started_ms = 10000.
@@ -378,7 +387,7 @@ static void test_cooldown_and_display_sleep_suppression() {
   bool goOnAir = false, merged = false;
   CHECK(wifi_sm_scan_cooldown_ms(&s, 1000, FUXI_WIFI_SCAN_COOLDOWN_MS) == 0);
   CHECK(wifi_sm_scan_begin(&s, false, false, false, false, false, &ch, 1, 1000, &a, &goOnAir, &merged) == 0);
-  wifi_sm_scan_on_air_result(&s, 0, merged, &ch, 1, 1000);
+  wifi_sm_scan_on_air_result(&s, 0, merged, &ch, 1, 1000, &a);
   wifi_sm_on_hw_scan_done(&s, 2000, &a);
   // Back-to-back scan 11 ms later requires 69 ms cooldown; >= 80 ms requires 0 ms.
   CHECK(wifi_sm_scan_cooldown_ms(&s, 2011, FUXI_WIFI_SCAN_COOLDOWN_MS) == 69);
@@ -414,6 +423,69 @@ static void test_cooldown_and_display_sleep_suppression() {
   CHECK(goOnAir && s.scan == WIFI_SCAN_ON_AIR);
 }
 
+static void test_on_air_scan_rejection_fallback() {
+  WifiControlState s;
+  WifiActions a;
+  wifi_sm_init(&s, false);
+
+  const uint32_t chans[38] = {
+      2412, 2417, 2422, 2427, 2432, 2437, 2442, 2447, 2452, 2457, 2462, 2467, 2472,
+      5180, 5200, 5220, 5240, 5260, 5280, 5300, 5320,
+      5500, 5520, 5540, 5560, 5580, 5600, 5620, 5640, 5660, 5680, 5700, 5720,
+      5745, 5765, 5785, 5805, 5825};
+  bool goOnAir = false, merged = false;
+  CHECK(sizeof(chans) / sizeof(chans[0]) == 38u);
+  CHECK(wifi_sm_scan_begin(&s, false, false, false, false, false, chans, 38u,
+                           1000, &a, &goOnAir, &merged) == 0);
+  CHECK(goOnAir && !merged);
+  CHECK(s.scan == WIFI_SCAN_ON_AIR && s.scan_started_ms == 1000);
+
+  // A second request merges into the scan already on the air. A rejection of the second request must leave the first alone.
+  CHECK(wifi_sm_scan_begin(&s, false, false, false, false, false, chans, 1, 1500, &a, &goOnAir, &merged) == 0);
+  CHECK(goOnAir && merged);
+  const uint32_t genAtMerge = s.scan_gen;
+  const uint32_t trAtMerge = s.transitions_scan;
+  wifi_sm_scan_on_air_result(&s, -16, merged, chans, 1, 1500, &a);
+  CHECK(s.scan == WIFI_SCAN_ON_AIR);
+  CHECK(s.scan_gen == genAtMerge && s.transitions_scan == trAtMerge);
+  CHECK(s.scan_started_ms == 1000);
+  CHECK(a.bits == WIFI_ACT_NONE);
+
+  // The first scan's own rejection rolls it back and requests exactly one scan-done event; wifid reads the cache immediately.
+  const uint32_t trBeforeReject = s.transitions_scan;
+  wifi_sm_scan_on_air_result(&s, -16, false, chans, 38u, 1600, &a);
+  CHECK(s.scan == WIFI_SCAN_IDLE);
+  CHECK(s.scan_started_ms == 0);
+  CHECK(s.scan_gen == genAtMerge + 1u);
+  CHECK(s.transitions_scan == trBeforeReject + 1u);
+  CHECK(a.bits == WIFI_ACT_POST_SCAN_DONE);
+  CHECK(wifi_sm_effective_apple_state(&s, 0) == 0);
+
+  // A late hardware scan-done for the rejected attempt is stale and cannot post a second completion.
+  wifi_sm_on_hw_scan_done(&s, 2000, &a);
+  CHECK(a.bits == WIFI_ACT_NONE && s.stale_scan_dropped == 1);
+  wifi_sm_scan_on_air_result(&s, -16, false, chans, 1, 2100, &a);
+  CHECK(a.bits == WIFI_ACT_NONE && s.scan == WIFI_SCAN_IDLE);
+
+  // Rejection while the radio is off does not produce a scan-done event either.
+  bool needDisc = false;
+  wifi_sm_power_begin(&s, false, false, 2200, &a, &needDisc);
+  wifi_sm_power_finish(&s, false, &a);
+  wifi_sm_scan_on_air_result(&s, -1, false, chans, 1, 2300, &a);
+  CHECK(a.bits == WIFI_ACT_NONE && s.scan == WIFI_SCAN_IDLE);
+
+  // A merged scan whose start succeeds keeps the original timestamp and completes on the hardware scan-done.
+  wifi_sm_power_begin(&s, true, false, 3000, &a, &needDisc);
+  wifi_sm_power_finish(&s, true, &a);
+  CHECK(wifi_sm_scan_begin(&s, false, false, false, false, false, chans, 38u,
+                           3100, &a, &goOnAir, &merged) == 0);
+  CHECK(goOnAir && !merged);
+  wifi_sm_scan_on_air_result(&s, 0, merged, chans, 38u, 3100, &a);
+  CHECK(a.bits == WIFI_ACT_NONE && s.scan == WIFI_SCAN_ON_AIR);
+  wifi_sm_on_hw_scan_done(&s, 3500, &a);
+  CHECK(a.bits == WIFI_ACT_POST_SCAN_DONE && s.scan == WIFI_SCAN_IDLE && s.last_hw_scan_done_ms == 3500);
+}
+
 int main() {
   test_initial_and_cached_scan();
   test_on_air_scan_and_power_generation_isolation();
@@ -422,6 +494,7 @@ int main() {
   test_link_lost_during_join_and_keep_join();
   test_watchdogs_and_effective_state();
   test_cooldown_and_display_sleep_suppression();
+  test_on_air_scan_rejection_fallback();
   std::printf("wifi_state_machine_host: PASS (%d checks)\n", gChecks);
   return 0;
 }

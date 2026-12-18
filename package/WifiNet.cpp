@@ -960,11 +960,16 @@ int exec_cmd(WifiCmd &c) {
     const int result = nw_wifi_scan_frequencies(
         c.ssid_len && c.ssid_len <= 32 ? c.ssid : nullptr, c.ssid_len <= 32 ? c.ssid_len : 0,
         c.mhz_count ? c.mhz : nullptr, c.mhz_count);
+    WifiActions resultAct{};
     state_lock();
-    wifi_sm_scan_on_air_result(&gSm, result, merged, c.mhz_count ? c.mhz : nullptr, c.mhz_count, airNow);
+    wifi_sm_scan_on_air_result(&gSm, result, merged, c.mhz_count ? c.mhz : nullptr, c.mhz_count, airNow, &resultAct);
     state_unlock();
+    execute_actions(resultAct);
     if (result) {
-      log(4, "wifi-net: scan rejected by module (%d, radio=%u sta=%u)", result, radio, raw.state);
+      static unsigned failShown;
+      if (failShown++ < 64)
+        log(4, "wifi-net: on-air scan rejected by module (%d, radio=%u sta=%u): scan done posted from cache (fresh=%d)",
+            result, radio, raw.state, fresh_bss_count());
       return ENETDOWN;
     }
     sheng_wifi_wake();
@@ -1117,10 +1122,10 @@ int apple80211(bool set, apple80211req &rq) {
                                                   SHENG_WIFI_SCAN_ONE_CHANNELS, mhz);
       } else {
         const uint32_t copied = SHENG_WIFI_SCAN_MULTIPLE_CHANNELS + SHENG_WIFI_SCAN_CHANNELS_READ * SHENG_WIFI_SCAN_CHANNEL_ENTRY;
-        static_assert(0x600 >= SHENG_WIFI_SCAN_MULTIPLE_CHANNELS + SHENG_WIFI_SCAN_CHANNELS_READ * SHENG_WIFI_SCAN_CHANNEL_ENTRY &&
-                      0x600 + sizeof(sheng_wifi_scan_multiple) <= sizeof(Out), "parsed names fit behind the request");
+        static_assert(0x900 >= SHENG_WIFI_SCAN_MULTIPLE_CHANNELS + SHENG_WIFI_SCAN_CHANNELS_READ * SHENG_WIFI_SCAN_CHANNEL_ENTRY &&
+                      0x900 + sizeof(sheng_wifi_scan_multiple) <= sizeof(Out), "parsed names fit behind the request");
         if (copy_in(rq, out.raw, copied)) return EFAULT;
-        sheng_wifi_scan_multiple *names = reinterpret_cast<sheng_wifi_scan_multiple *>(out.raw + 0x600);
+        sheng_wifi_scan_multiple *names = reinterpret_cast<sheng_wifi_scan_multiple *>(out.raw + 0x900);
         const uint32_t held = rq.req_len < copied ? rq.req_len : copied;
         const int bad = sheng_wifi_scan_multiple_parse(out.raw, held, names);
         if (!bad) frequencies = sheng_wifi_scan_frequencies(out.raw, held, SHENG_WIFI_SCAN_MULTIPLE_CHANNEL_COUNT, SHENG_WIFI_SCAN_MULTIPLE_CHANNELS, mhz);

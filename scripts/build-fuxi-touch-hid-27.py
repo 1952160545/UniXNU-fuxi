@@ -339,6 +339,7 @@ def main():
     # ShengBattery and ShengAudioService register their IOKit subclasses late between preModLoad and postModLoad.
     adsp_inc = ['-I', pkg, '-Wno-error', '-w']
     compile_from_record(cxx_rec, pkg / 'AdspProbe.cpp', OUT / 'AdspProbe.o', extra=adsp_inc, is_cpp=True)
+    compile_from_record(cxx_rec, pkg / 'ModemProbe.cpp', OUT / 'ModemProbe.o', extra=adsp_inc, is_cpp=True)
     compile_from_record(cxx_rec, pkg / 'BatteryProbe.cpp', OUT / 'BatteryProbe.o', extra=adsp_inc, is_cpp=True)
     compile_from_record(cxx_rec, pkg / 'ShengBattery.cpp', OUT / 'ShengBattery.o', extra=adsp_inc, is_cpp=True)
     run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
@@ -352,8 +353,10 @@ def main():
     run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
          '--globalize-symbol=__GLOBAL__sub_I_FuxiCameraService.cpp', OUT / 'FuxiCameraService.o', OUT / 'FuxiCameraService.late.o'])
     compile_from_record(bsd_rec, pkg / 'AdspFirmware.c', OUT / 'AdspFirmware.o', extra=adsp_inc, is_cpp=False)
+    compile_from_record(bsd_rec, pkg / 'ModemFirmware.c', OUT / 'ModemFirmware.o', extra=adsp_inc, is_cpp=False)
     adsp_battery_objects = [
         OUT / 'AdspProbe.o',
+        OUT / 'ModemProbe.o',
         OUT / 'BatteryProbe.o',
         OUT / 'ShengBattery.late.o',
         OUT / 'AudioProbe.o',
@@ -361,6 +364,7 @@ def main():
         OUT / 'FuxiCameraProbe.o',
         OUT / 'FuxiCameraService.late.o',
         OUT / 'AdspFirmware.o',
+        OUT / 'ModemFirmware.o',
     ]
     for src in (
         pkg / 'FatVolume.c',

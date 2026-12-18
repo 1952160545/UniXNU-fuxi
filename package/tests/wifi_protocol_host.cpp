@@ -22,10 +22,10 @@ static void test_supported_channels_and_roundtrip() {
   const uint16_t *mhz = wifi_proto_supported_mhz(&count);
   CHECK(mhz != nullptr);
   CHECK(count == FUXI_WIFI_SUPPORTED_CHANNEL_COUNT);
-  CHECK(count == 26u);
+  CHECK(count == 38u);
   CHECK(count <= SHENG_WIFI_SCAN_FREQUENCIES);
 
-  bool sawCh12 = false, sawCh13 = false, sawCh52 = false, sawCh64 = false, sawCh165 = false;
+  bool sawCh12 = false, sawCh13 = false, sawCh52 = false, sawCh64 = false, sawCh100 = false, sawCh144 = false, sawCh165 = false;
   for (size_t i = 0; i < count; ++i) {
     if (i > 0) CHECK(mhz[i] > mhz[i - 1]);
     struct sheng_wifi_channel ch{};
@@ -37,9 +37,11 @@ static void test_supported_channels_and_roundtrip() {
     if (mhz[i] == 2472u) { sawCh13 = true; CHECK(ch.channel == 13u && (ch.flags & SHENG_WIFI_CHANNEL_2GHZ)); }
     if (mhz[i] == 5260u) { sawCh52 = true; CHECK(ch.channel == 52u && (ch.flags & SHENG_WIFI_CHANNEL_5GHZ)); }
     if (mhz[i] == 5320u) { sawCh64 = true; CHECK(ch.channel == 64u && (ch.flags & SHENG_WIFI_CHANNEL_5GHZ)); }
+    if (mhz[i] == 5500u) { sawCh100 = true; CHECK(ch.channel == 100u && (ch.flags & SHENG_WIFI_CHANNEL_5GHZ)); }
+    if (mhz[i] == 5720u) { sawCh144 = true; CHECK(ch.channel == 144u && (ch.flags & SHENG_WIFI_CHANNEL_5GHZ)); }
     if (mhz[i] == 5825u) { sawCh165 = true; CHECK(ch.channel == 165u && (ch.flags & SHENG_WIFI_CHANNEL_5GHZ)); }
   }
-  CHECK(sawCh12 && sawCh13 && sawCh52 && sawCh64 && sawCh165);
+  CHECK(sawCh12 && sawCh13 && sawCh52 && sawCh64 && sawCh100 && sawCh144 && sawCh165);
 
   // Edge cases: ch 14 and out-of-range frequencies (must not underflow).
   struct sheng_wifi_channel ch{};
@@ -51,6 +53,59 @@ static void test_supported_channels_and_roundtrip() {
   CHECK(ch.channel == 0u && ch.flags == 0u);
   wifi_proto_fill_channel(&ch, 6100u);
   CHECK(ch.channel == 0u && ch.flags == 0u);
+}
+
+static void test_scan_request_frequencies() {
+  CHECK(SHENG_WIFI_SCAN_FREQUENCIES == 64u);
+  CHECK(SHENG_WIFI_SCAN_CHANNELS_READ == 128u);
+  // Request 10 layout: count at 0x44, list at 0x48, 12-byte entries {version, channel, flags}.
+  uint32_t mhz[SHENG_WIFI_SCAN_FREQUENCIES];
+  uint8_t req[SHENG_WIFI_SCAN_MULTIPLE_CHANNELS + SHENG_WIFI_SCAN_CHANNELS_READ * SHENG_WIFI_SCAN_CHANNEL_ENTRY];
+  std::memset(req, 0, sizeof(req));
+  auto put32 = [](uint8_t *p, uint32_t v) { std::memcpy(p, &v, 4); };
+  auto putChan = [&](uint32_t index, uint32_t channel, uint32_t flags) {
+    uint8_t *e = req + SHENG_WIFI_SCAN_MULTIPLE_CHANNELS + index * SHENG_WIFI_SCAN_CHANNEL_ENTRY;
+    put32(e, 1u); put32(e + 4, channel); put32(e + 8, flags);
+  };
+
+  // 1) 38 channels (13 on 2.4 GHz + 25 on 5 GHz, including the 12 DFS channels): previously above the 32 cap, now passed through in order.
+  put32(req + SHENG_WIFI_SCAN_MULTIPLE_CHANNEL_COUNT, 38u);
+  uint32_t n = 0;
+  for (uint32_t ch = 1; ch <= 13; ++ch) putChan(n++, ch, 0x8u);
+  for (uint32_t ch = 36; ch <= 64; ch += 4) putChan(n++, ch, 0x10u);
+  for (uint32_t ch = 100; ch <= 144; ch += 4) putChan(n++, ch, 0x10u);
+  for (uint32_t ch = 149; ch <= 165; ch += 4) putChan(n++, ch, 0x10u);
+  CHECK(n == 38u);
+  CHECK(sheng_wifi_scan_frequencies(req, sizeof(req), SHENG_WIFI_SCAN_MULTIPLE_CHANNEL_COUNT, SHENG_WIFI_SCAN_MULTIPLE_CHANNELS, mhz) == 38u);
+  CHECK(mhz[0] == 2412u && mhz[12] == 2472u && mhz[13] == 5180u && mhz[21] == 5500u && mhz[37] == 5825u);
+
+  // 2) 128 entries where 6 GHz channels are interleaved: filtered entries are skipped without hitting the read cap.
+  std::memset(req, 0, sizeof(req));
+  put32(req + SHENG_WIFI_SCAN_MULTIPLE_CHANNEL_COUNT, 128u);
+  for (uint32_t i = 0; i < 128u; ++i) {
+    if ((i & 1u) == 0) putChan(i, 1u + (i % 13u), 0x8u);
+    else putChan(i, 1u + (i % 200u), 0x10u);  // 6 GHz-like flags are not set here; use explicit unsupported below
+  }
+  // Give all odd entries unknown flags (e.g. 6 GHz) so only the 64 2.4 GHz entries count, with duplicates collapsed.
+  for (uint32_t i = 1; i < 128u; i += 2) putChan(i, 1u + (i % 230u), 0x20u);
+  CHECK(sheng_wifi_scan_frequencies(req, sizeof(req), SHENG_WIFI_SCAN_MULTIPLE_CHANNEL_COUNT, SHENG_WIFI_SCAN_MULTIPLE_CHANNELS, mhz) == 13u);
+
+  // 3) 65 distinct 5 GHz frequencies: above the 64 cap returns 0 (driver falls back to every-band scan), does not overflow.
+  std::memset(req, 0, sizeof(req));
+  put32(req + SHENG_WIFI_SCAN_MULTIPLE_CHANNEL_COUNT, 65u);
+  for (uint32_t i = 0; i < 65u; ++i) putChan(i, 1u + i, 0x10u);
+  CHECK(sheng_wifi_scan_frequencies(req, sizeof(req), SHENG_WIFI_SCAN_MULTIPLE_CHANNEL_COUNT, SHENG_WIFI_SCAN_MULTIPLE_CHANNELS, mhz) == 0u);
+
+  // 4) 64 distinct frequencies fit exactly.
+  put32(req + SHENG_WIFI_SCAN_MULTIPLE_CHANNEL_COUNT, 64u);
+  CHECK(sheng_wifi_scan_frequencies(req, sizeof(req), SHENG_WIFI_SCAN_MULTIPLE_CHANNEL_COUNT, SHENG_WIFI_SCAN_MULTIPLE_CHANNELS, mhz) == 64u);
+
+  // 5) 129 entries exceed the read cap and return 0; a truncated buffer also returns 0.
+  put32(req + SHENG_WIFI_SCAN_MULTIPLE_CHANNEL_COUNT, 129u);
+  CHECK(sheng_wifi_scan_frequencies(req, sizeof(req), SHENG_WIFI_SCAN_MULTIPLE_CHANNEL_COUNT, SHENG_WIFI_SCAN_MULTIPLE_CHANNELS, mhz) == 0u);
+  put32(req + SHENG_WIFI_SCAN_MULTIPLE_CHANNEL_COUNT, 1u);
+  CHECK(sheng_wifi_scan_frequencies(req, SHENG_WIFI_SCAN_MULTIPLE_CHANNELS + SHENG_WIFI_SCAN_CHANNEL_ENTRY - 1u,
+                                    SHENG_WIFI_SCAN_MULTIPLE_CHANNEL_COUNT, SHENG_WIFI_SCAN_MULTIPLE_CHANNELS, mhz) == 0u);
 }
 
 static void test_snr_and_phy_mode() {
@@ -172,6 +227,7 @@ static void test_scan_dedup() {
 
 int main() {
   test_supported_channels_and_roundtrip();
+  test_scan_request_frequencies();
   test_snr_and_phy_mode();
   test_country_ie_and_locale();
   test_synthesize_current_network();

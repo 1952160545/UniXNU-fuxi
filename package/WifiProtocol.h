@@ -4,7 +4,7 @@
 // Pure, freestanding C11/C++17 helpers (host-tested under ASan/UBSan by
 // package/tests/wifi_protocol_host.cpp) covering:
 // - Channel table & frequency <-> Apple80211 channel conversion (2.4 GHz ch 1-13 +
-//   5 GHz UNII-1/2/3 = 26 channels, fitting within NW_WIFI_SCAN_FREQUENCIES_MAX = 32);
+//   5 GHz UNII-1/2A/2C/3 = 38 channels, fitting within NW_WIFI_SCAN_FREQUENCIES_MAX = 64);
 // - PHY mode, auth type, SNR clamping, and 802.11d country -> Apple80211 locale mapping;
 // - BSSID deduplication set for consistent kScanResult drain passes.
 #ifndef FUXI_WIFI_PROTOCOL_H
@@ -46,17 +46,20 @@ enum WifiAppleLocale {
   WIFI_LOCALE_ROW     = 6u,
 };
 
-// 26 supported channels: 2.4 GHz ch 1-13 (13) + 5 GHz UNII-1 ch 36-48 (4) +
-// UNII-2 ch 52-64 (4) + UNII-3 ch 149-165 (5). Total 26 <= SHENG_WIFI_SCAN_FREQUENCIES (32),
-// so full-list scans stay bounded and never spill into slow every-band scans.
-#define FUXI_WIFI_SUPPORTED_CHANNEL_COUNT 26u
+// 38 supported channels: 2.4 GHz ch 1-13 (13) + 5 GHz UNII-1 ch 36-48 (4) + UNII-2A ch 52-64 (4) +
+// UNII-2C/DFS ch 100-144 (12) + UNII-3 ch 149-165 (5). Total 38 <= SHENG_WIFI_SCAN_FREQUENCIES (64),
+// so full-list scans stay bounded and never spill into slow every-band scans. DFS channels are listed for passive
+// scanning; the radio/regulatory domain still decides whether they are used, and this table grants no radar/DFS transmit right.
+#define FUXI_WIFI_SUPPORTED_CHANNEL_COUNT 38u
 
 static inline const uint16_t *wifi_proto_supported_mhz(size_t *count) {
   static const uint16_t kChannels[FUXI_WIFI_SUPPORTED_CHANNEL_COUNT] = {
       // 2.4 GHz channels 1..13 (includes CN/EU channels 12 & 13)
       2412, 2417, 2422, 2427, 2432, 2437, 2442, 2447, 2452, 2457, 2462, 2467, 2472,
-      // 5 GHz UNII-1 (36, 40, 44, 48) + UNII-2 (52, 56, 60, 64) + UNII-3 (149, 153, 157, 161, 165)
-      5180, 5200, 5220, 5240, 5260, 5280, 5300, 5320, 5745, 5765, 5785, 5805, 5825,
+      // 5 GHz UNII-1 (36, 40, 44, 48) + UNII-2A (52, 56, 60, 64) + UNII-2C/DFS (100..144) + UNII-3 (149, 153, 157, 161, 165)
+      5180, 5200, 5220, 5240, 5260, 5280, 5300, 5320,
+      5500, 5520, 5540, 5560, 5580, 5600, 5620, 5640, 5660, 5680, 5700, 5720,
+      5745, 5765, 5785, 5805, 5825,
   };
   if (count) *count = FUXI_WIFI_SUPPORTED_CHANNEL_COUNT;
   return kChannels;

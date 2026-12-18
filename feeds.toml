@@ -42,3 +42,12 @@ name = "QcomDwc3"
 kind = "refer"
 git = "https://github.com/UniXNU/QcomDwc3.git"
 commit = "f5edd26d8c539a4faff2c6de151ba4a3c8796bde"
+
+# Ath12kWifi above the catalog pin 61c3fac: a42666a raises NW_WIFI_SCAN_FREQUENCIES_MAX from 32 to 64 (paired with
+# SHENG_WIFI_SCAN_FREQUENCIES/FUXI_WIFI_SUPPORTED_CHANNEL_COUNT in package/WifiScan.h and WifiProtocol.h), and 9b1a49c adds
+# the optional MHI M3 platform-sleep entry points. Both are additive ABI changes; WifiProbe's static nw_board keeps defaults.
+[[source]]
+name = "Ath12kWifi"
+kind = "driver"
+git = "https://github.com/UniXNU/Ath12kWifi.git"
+commit = "9b1a49c5b6590898cdbc332803669d9592a8a15f"

@@ -381,13 +381,19 @@ static inline int wifi_sm_scan_begin(struct WifiControlState *s, bool cached_onl
 }
 
 // Record the synchronous result of nw_wifi_scan_frequencies().
+// A new (non-merged) on-air scan rejected by the module is rolled back and asks for a scan-done event: wifid then reads the cached
+// BSSes at once instead of waiting for its 22 s watchdog when a scan start is refused (for example while the firmware is busy).
 static inline void wifi_sm_scan_on_air_result(struct WifiControlState *s, int module_err, bool merged,
-                                              const uint32_t *mhz, size_t mhz_count, uint64_t now_ms) {
+                                              const uint32_t *mhz, size_t mhz_count, uint64_t now_ms,
+                                              struct WifiActions *act) {
+  wifi_actions_clear(act);
   if (module_err) {
     if (!merged && s->scan == WIFI_SCAN_ON_AIR) {
       s->scan = WIFI_SCAN_IDLE;
       s->scan_gen++;
       s->scan_started_ms = 0;
+      s->transitions_scan++;
+      act->bits |= WIFI_ACT_POST_SCAN_DONE;
     }
     return;
   }
