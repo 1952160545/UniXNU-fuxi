@@ -26,9 +26,11 @@
 //   - SMC calls are serialized by the secure monitor; survey queries run before ADSP starts, bring-up runs after ADSP is ready + 3 s.
 //   - The modem firmware reader (ModemFirmware.c) owns its own partition/FAT cache and never shares AdspFirmware's globals.
 #include <IOKit/IOLib.h>
+#include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/IODeviceMemory.h>
 #include <kern/thread.h>
 #include <kern/clock.h>
+#include <mach/mach_time.h>
 #include <string.h>
 #include <sys/errno.h>
 #include <pexpert/pexpert.h>
