@@ -145,7 +145,7 @@ jobs:
         env:
           FREEBSD_LOCKED: 95719d8a895bf8170851e9844d9b4092b1d2b6fe
         run: |
-          deps=UniXNU/out/feeds/Ath12kWifi-eb060acf/deps/freebsd
+          deps=UniXNU/out/feeds/Ath12kWifi-dd5a748f/deps/freebsd
           if [ -d "$deps/.git" ] && [ "$(git -C "$deps" rev-parse HEAD)" = "$FREEBSD_LOCKED" ]; then
             echo "freebsd already at $FREEBSD_LOCKED"
             exit 0
